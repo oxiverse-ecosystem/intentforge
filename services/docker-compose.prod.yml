@@ -316,6 +316,25 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  # Watches the public hostname and restarts cloudflared after repeated
+  # 530/1033 tunnel errors. Needs the Docker socket to issue the restart.
+  cloudflared-watchdog:
+    image: docker:27-cli
+    container_name: if-cloudflared-watchdog
+    profiles:
+      - tunnel
+    depends_on:
+      cloudflared:
+        condition: service_started
+    environment:
+      - WATCH_TARGET=if-cloudflared
+      - WATCH_URL=https://api.oxiverse.com/health
+    entrypoint: ["/bin/sh", "/watchdog.sh"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./cloudflared/watchdog.sh:/watchdog.sh:ro
+    restart: unless-stopped
+
 volumes:
   invidious-db-data:
   geolite2-data:

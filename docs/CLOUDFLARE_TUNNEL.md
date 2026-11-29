@@ -63,10 +63,27 @@ The search endpoints are public by design. `/goals`, `/shopping` and `/commerce/
 
 For a small set of real testers, add a Cloudflare **Access application** for the hostname with an email/PIN policy (Zero Trust → Access → Applications). That keeps the gateway auth model unchanged while limiting who can reach it. Cloudflare also applies WAF and DDoS protection in front of the origin.
 
+## Automatic recovery
+
+Error 1033 means Cloudflare cannot find a healthy `cloudflared` instance for the hostname; Cloudflare recommends checking whether the tunnel is Active/Healthy/Down/Degraded and reviewing connector logs and firewall rules.[1][4] One connector normally makes four connections for high availability, and replicas are Cloudflare's recommended failover mechanism.[2] This stack intentionally does **not** run replicas; instead it uses a local watchdog:
+
+- `cloudflared-watchdog` (same `tunnel` profile) polls `https://api.oxiverse.com/health` every 30s.
+- Three consecutive non-200 responses trigger `docker restart <cloudflared container>`, followed by a 90s cooldown.
+- It mounts `/var/run/docker.sock` so it can issue the restart; only enable the profile on a host you control.
+
+Limit: the watchdog lives inside Docker, so it cannot recover from Docker Desktop itself being stopped. In that case start Docker; the stack's restart policies bring the containers back. A second connector on another host would cover host-level failure, but replicas were explicitly not wanted here.
+
 ## Troubleshooting
 
-- **Tunnel stays Down / `failed to connect`:** the compose service forces `--protocol http2` because gluetun's VPN rotation briefly blocks QUIC/UDP (`sendmsg: operation not permitted`). Do not switch back to `auto` on this stack; TCP/443 survives the rotation. Recreate with `docker compose -f docker-compose.dev.yml --profile tunnel up -d --no-deps --force-recreate cloudflared` after changing the command.
+- `cloudflared` already forces `--protocol http2`; Cloudflare documents `protocol`, `retries` and `grace-period` as run parameters, and warns that retry backoff is already exponential.[3]
 - **502 at the hostname:** the route Service URL must be `http://localhost:4000`; `http://gateway:4000` will not resolve in the shared netns. Confirm the gateway itself responds with `curl -s http://localhost:4000/health` from the `gluetun` container.
 - **`TUNNEL_TOKEN` not applied:** compose reads `../.env` via `env_file` because it is invoked from `services/`; check with `docker exec if-dev-cloudflared printenv TUNNEL_TOKEN` (prints the value — avoid pasting it anywhere).
 - **Recreating `gluetun` orphans netns sharers:** after changing gluetun, force-recreate `cloudflared` and other `network_mode: service:gluetun` containers, then re-check `docker exec <c> readlink /proc/self/ns/net`.
 - **Stop exposing:** `docker compose -f docker-compose.dev.yml --profile tunnel stop cloudflared` (or remove the `tunnel` profile start). No other service is affected; the stack does not start cloudflared by default.
+
+## Sources
+
+[1] https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1033
+[2] https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability
+[3] https://developers.cloudflare.com/tunnel/reference/run-parameters
+[4] https://developers.cloudflare.com/tunnel/troubleshooting
