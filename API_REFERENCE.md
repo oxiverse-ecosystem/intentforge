@@ -243,11 +243,11 @@ Fast search endpoint. Returns results from the local crawl index only — no Sea
 | Parameter | Type   | Required | Default | Description                |
 |-----------|--------|----------|---------|----------------------------|
 | `q`       | string | yes      | —       | Search query (URL-encoded) |
-| `limit`   | int    | no       | `24`    | Max results to return      |
+| `limit`   | int    | no       | `10`    | Max results to return (1–100; `count`/`n` aliases) |
 
 **Response** `200 OK`
 
-> **Verified (this session):** the real body is `{ "count": <int>, "results": [ ... ], "source": <str> }`. The top-level `source` field IS present (observed value `"local"` on this instance); each result also carries `sources: ["local"]` internally. `count` reflects the number returned (default 10 in this run; `limit` is accepted but the local fast path returned 10).
+> **Response shape:** `{ "count": <int>, "results": [ ... ], "source": <str> }`. The top-level `source` field is present (`"local"`); each result also carries `sources: ["local"]`. `count` reflects the number returned. `limit` (and `count`/`n`) is honoured over 1–100 and defaults to 10; the fast path is cached by query **and** limit, so different limits do not share an entry.
 
 ```json
 {

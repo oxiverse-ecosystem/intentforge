@@ -21564,7 +21564,13 @@ fn fallback_intent(q: &str) -> IntentResponse {
 
 // ─── Fast Search: Local Index Only (~100ms) ───────────────────────
 // Returns only local index results. No SearXNG, no intent analysis.
-// Frontend can call this + /search in parallel for instant feedback.
+fn fast_limit(params: &SearchParams) -> usize {
+    params.limit.or(params.count).or(params.n).unwrap_or(10).clamp(1, 100)
+}
+
+fn fast_cache_key(q: &str, limit: usize) -> String {
+    format!("fast:{}:{}", q.trim().to_lowercase(), limit)
+}
 
 async fn handle_search_fast(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
@@ -21572,6 +21578,7 @@ async fn handle_search_fast(
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     let q = params.q.clone().unwrap_or_default();
     let q_encoded = urlencoding::encode(&q);
+    let limit = fast_limit(&params);
 
     // Guard: missing or empty `q` — return 400 with the documented body.
     if q.is_empty() {
@@ -21586,14 +21593,14 @@ async fn handle_search_fast(
     }
 
     // Check cache first
-    let cache_key = format!("fast:{}", q.to_lowercase().trim());
+    let cache_key = fast_cache_key(&q, limit);
     if let Some(cached) = state.cache.get(&cache_key) {
         let value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
         return (axum::http::StatusCode::OK, Json(value));
     }
 
     // Query local index only — no network calls except to indexer
-    let indexer_url = format!("{}/search?q={}", indexer_url(), q_encoded);
+    let indexer_url = format!("{}/search?q={}&limit={}", indexer_url(), q_encoded, limit);
     let results = match state.http_client.get(&indexer_url).send().await {
         Ok(resp) => {
             match read_json_bounded::<Vec<IndexerResult>>(resp).await {
@@ -21623,6 +21630,8 @@ async fn handle_search_fast(
         Err(_) => vec![]
     };
 
+    let mut results = results;
+    results.truncate(limit);
     let response = serde_json::json!({
         "source": "local",
         "results": results,
@@ -27315,6 +27324,42 @@ mod negative_constraint_retention_tests {
             "title-dominated result should get score 0.0, got {}",
             score
         );
+    }
+}
+
+#[cfg(test)]
+mod fast_limit_tests {
+    use super::*;
+
+    fn params(limit: Option<usize>, count: Option<usize>, n: Option<usize>) -> SearchParams {
+        SearchParams {
+            q: Some("rust".into()), limit, count, n,
+            offset: None, ip: None, snapshot_id: None,
+        }
+    }
+
+    #[test]
+    fn fast_limit_defaults_to_ten() {
+        assert_eq!(fast_limit(&params(None, None, None)), 10);
+    }
+
+    #[test]
+    fn fast_limit_uses_limit_then_aliases() {
+        assert_eq!(fast_limit(&params(Some(7), Some(9), Some(11))), 7);
+        assert_eq!(fast_limit(&params(None, Some(9), Some(11))), 9);
+        assert_eq!(fast_limit(&params(None, None, Some(11))), 11);
+    }
+
+    #[test]
+    fn fast_limit_clamps_to_one_and_one_hundred() {
+        assert_eq!(fast_limit(&params(Some(0), None, None)), 1);
+        assert_eq!(fast_limit(&params(Some(1000), None, None)), 100);
+    }
+
+    #[test]
+    fn fast_cache_key_includes_limit() {
+        assert_ne!(fast_cache_key("rust", 5), fast_cache_key("rust", 20));
+        assert_eq!(fast_cache_key("Rust", 20), fast_cache_key("rust", 20));
     }
 }
 
