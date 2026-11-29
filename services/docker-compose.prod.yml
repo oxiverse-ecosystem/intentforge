@@ -304,15 +304,27 @@ services:
     container_name: if-cloudflared
     profiles:
       - tunnel
-    # Shares gluetun's netns, so the dashboard Service URL is http://localhost:4000
-    # (service-name DNS does not resolve inside a shared network namespace).
-    network_mode: "service:gluetun"
+    # Runs on the bridge network, NOT in gluetun's netns, so VPN rotations
+    # cannot drop the tunnel. The sidecar keeps the dashboard route URL
+    # http://localhost:4000 working via the gateway's published host port.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - ../.env
-    # HTTP/2 over TCP survives VPN rotations; QUIC/UDP is briefly blocked by gluetun.
     command: tunnel --no-autoupdate --protocol http2 --loglevel info run
+    restart: unless-stopped
+
+  cloudflared-origin:
+    image: alpine/socat:latest
+    container_name: if-cloudflared-origin
+    profiles:
+      - tunnel
+    network_mode: "service:cloudflared"
+    entrypoint: ["/bin/sh", "/origin-proxy.sh"]
+    volumes:
+      - ./cloudflared/origin-proxy.sh:/origin-proxy.sh:ro
     depends_on:
-      gluetun:
+      cloudflared:
         condition: service_started
     restart: unless-stopped
 
@@ -327,7 +339,7 @@ services:
       cloudflared:
         condition: service_started
     environment:
-      - WATCH_TARGET=if-cloudflared
+      - WATCH_TARGETS=if-cloudflared if-cloudflared-origin
       - WATCH_URL=https://api.oxiverse.com/health
     entrypoint: ["/bin/sh", "/watchdog.sh"]
     volumes:
