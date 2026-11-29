@@ -63,11 +63,17 @@ fn default_replace_existing() -> bool {
 struct SearchParams {
     q: String,
     #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
     vector: Option<String>,
     #[serde(default)]
     min_score: Option<f32>, // Semantic threshold
     #[serde(default)]
     freshness_boost: Option<bool>,
+}
+
+fn effective_search_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(50).clamp(1, 100)
 }
 
 #[derive(Serialize)]
@@ -555,6 +561,7 @@ async fn handle_search(
     let vector = params.vector.clone();
     let min_score = params.min_score;
     let freshness_boost = params.freshness_boost;
+    let search_limit = effective_search_limit(params.limit);
 
     let results = tokio::task::spawn_blocking(move || {
         let searcher = state_clone.reader.searcher();
@@ -605,7 +612,7 @@ async fn handle_search(
             }
         };
 
-        let limit = 50;
+        let limit = search_limit;
         let top_docs = searcher.search(&query, &tantivy::collector::TopDocs::with_limit(limit)).unwrap_or_default();
 
         let title_hits: std::collections::HashSet<String> = searcher.search(&title_query, &tantivy::collector::TopDocs::with_limit(limit))
@@ -921,6 +928,18 @@ async fn handle_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_search_limit_defaults_to_fifty() {
+        assert_eq!(effective_search_limit(None), 50);
+    }
+
+    #[test]
+    fn effective_search_limit_uses_and_clamps_requested_limit() {
+        assert_eq!(effective_search_limit(Some(20)), 20);
+        assert_eq!(effective_search_limit(Some(0)), 1);
+        assert_eq!(effective_search_limit(Some(1000)), 100);
+    }
 
     #[test]
     fn dir_size_recursive_counts_nested_store() {
