@@ -63,6 +63,12 @@ The search endpoints are public by design. `/goals`, `/shopping` and `/commerce/
 
 For a small set of real testers, add a Cloudflare **Access application** for the hostname with an email/PIN policy (Zero Trust → Access → Applications). That keeps the gateway auth model unchanged while limiting who can reach it. Cloudflare also applies WAF and DDoS protection in front of the origin.
 
+## Tunnel networking
+
+`cloudflared` runs on the normal Docker bridge network, **not** in gluetun's network namespace. Gluetun rotates the VPN periodically, and that briefly blocked the tunnel's QUIC/UDP (and later TCP) connections, producing 502/530/1033 until the connector was restarted.
+
+The dashboard route stays `http://localhost:4000`. Because cloudflared is now on the bridge, a `cloudflared-origin` sidecar shares cloudflared's network namespace and listens on `localhost:4000`, forwarding to the gateway's published host port. For a remotely-managed tunnel the route's Service URL is configured in the dashboard, not a local config file[5], so this sidecar avoids asking you to change the dashboard entry.
+
 ## Automatic recovery
 
 Error 1033 means Cloudflare cannot find a healthy `cloudflared` instance for the hostname; Cloudflare recommends checking whether the tunnel is Active/Healthy/Down/Degraded and reviewing connector logs and firewall rules.[1][4] One connector normally makes four connections for high availability, and replicas are Cloudflare's recommended failover mechanism.[2] This stack intentionally does **not** run replicas; instead it uses a local watchdog:
@@ -87,3 +93,4 @@ Limit: the watchdog lives inside Docker, so it cannot recover from Docker Deskto
 [2] https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability
 [3] https://developers.cloudflare.com/tunnel/reference/run-parameters
 [4] https://developers.cloudflare.com/tunnel/troubleshooting
+[5] https://developers.cloudflare.com/tunnel/troubleshooting/https-origins
