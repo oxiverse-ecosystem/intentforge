@@ -710,6 +710,57 @@ fn item5_no_comparison_without_shared_id() {
     );
 }
 
+fn commerce_result_ccy(url: &str, gtin: &str, price: f64, currency: &str) -> Value {
+    json!({
+        "url": url,
+        "commerce": {
+            "url": url,
+            "observed_at": 100,
+            "source": "json-ld",
+            "data": {
+                "gtin": gtin,
+                "price": price,
+                "currency": currency,
+                "merchant": url
+            }
+        }
+    })
+}
+
+/// Currency guard: offers are only ever price-sorted within one currency.
+/// ₹20,000 must never be presented as "cheaper than" $198.00, and a lone
+/// USD offer for the same GTIN forms no comparison on its own.
+#[test]
+fn item5_never_sorts_across_currencies() {
+    let results = vec![
+        commerce_result_ccy("https://a.example/prod", "GTIN1", 20000.0, "INR"),
+        commerce_result_ccy("https://b.example/prod", "GTIN1", 198.0, "USD"),
+        commerce_result_ccy("https://c.example/prod", "GTIN1", 15000.0, "INR"),
+    ];
+    let comps = build_offer_comparisons(&results);
+    assert_eq!(comps.len(), 1, "only the INR pair forms a comparison");
+    let g = &comps[0];
+    assert_eq!(g.product_id.as_deref(), Some("GTIN1"));
+    assert_eq!(g.offers.len(), 2, "USD offer excluded from the INR group");
+    assert!(
+        g.offers.iter().all(|o| o.currency.as_deref() == Some("INR")),
+        "every offer in the group shares one currency"
+    );
+    assert_eq!(g.offers[0].price, Some(15000.0), "sorted ascending within INR");
+    assert_eq!(g.offers[1].price, Some(20000.0));
+}
+
+/// `/health/ready` rule: ready only when indexer + intent-engine + SearXNG
+/// all answered. Any single dependency down means not ready.
+#[test]
+fn readiness_requires_all_core_dependencies() {
+    assert!(readiness_ready(true, true, true));
+    assert!(!readiness_ready(false, true, true));
+    assert!(!readiness_ready(true, false, true));
+    assert!(!readiness_ready(true, true, false));
+    assert!(!readiness_ready(false, false, false));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // NO-MISREPRESENTATION: a fallback destination must never be a placeholder.
 //

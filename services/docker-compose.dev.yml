@@ -370,6 +370,8 @@ services:
       # locally; NEVER commit real keys. Production keys come from the runtime env.
       - SOVRN_COMMERCE_KEY=dummy-test-key-do-not-use
       # Supabase goal persistence in dev — mirrors production behaviour.
+      # (Briefly in_memory on 2026-12-08 while the hosted project's DNS was
+      # NXDOMAIN; project restored same day, schema intact, back to supabase.)
       # Keys come from ../../.env — never commit literal values.
       - IF_GOAL_STORE=supabase
       # SUPABASE_* keys come from ../.env via env_file — never literal here.
@@ -412,6 +414,44 @@ services:
       retries: 5
     restart: always
 
+  # Localhost access to the gateway WITHOUT going through the gluetun-published
+  # host port. That port (4000) still accepts Windows connections but never
+  # forwards them into the VM — empty reply, no packet reaches gluetun's netns
+  # — so `curl localhost:4000` from the Windows host fails while the VM-side
+  # port works and the public tunnel is healthy. This sidecar runs on the
+  # bridge network (a port Docker Desktop binds fresh, which works) and socats
+  # to `gluetun:4000`, the same container-to-container path cloudflared-origin
+  # uses.
+  #
+  #   local  -> http://localhost:4001
+  #   public -> https://api.oxiverse.com  (unchanged, via cloudflared)
+  #
+  # 4001 (not 4000) because 4000 is still allocated to gluetun's own mapping;
+  # reclaiming it would require recreating gluetun and every service sharing
+  # its netns. Once that recreate happens for other reasons, drop "4000:4000"
+  # from gluetun and publish 4000 here instead (MAPS=4000:4000).
+  gateway-local:
+    image: alpine/socat:latest
+    container_name: if-dev-gateway-local
+    mem_limit: 64m
+    environment:
+      - MAPS=4001:4000
+      - TARGET_HOST=gluetun
+    entrypoint: ["/bin/sh", "/port-forward.sh"]
+    volumes:
+      - ./host-proxy/port-forward.sh:/port-forward.sh:ro
+    ports:
+      - "4001:4001"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
+
   # Opt-in public access: docker compose -f docker-compose.dev.yml --profile tunnel up -d cloudflared
   # Requires TUNNEL_TOKEN in ../.env; see docs/CLOUDFLARE_TUNNEL.md.
   cloudflared:
@@ -422,7 +462,9 @@ services:
     # Runs on the bridge network, NOT in gluetun's netns, so periodic VPN
     # rotations cannot drop the tunnel. The dashboard Service URL stays
     # http://localhost:4000 because the sidecar below listens there and
-    # forwards to the gateway's published host port.
+    # forwards container-to-container to the gluetun service DNS name
+    # (the host-published port path is unreliable under VPN routing —
+    # see cloudflared/origin-proxy.sh).
     extra_hosts:
       - "host.docker.internal:host-gateway"
     env_file:

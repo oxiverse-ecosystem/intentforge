@@ -101,3 +101,7 @@ build/
 
 # Stale dated audit reports -- the live report is AUDIT_REPORT.md.
 /AUDIT_REPORT_[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md
+
+# Local affiliate-network research candidates (owner: mixing decided later;
+# keep the candidate pool out of the tracked tree until shortlisted)
+/docs/research/affiliate-networks-candidates.md

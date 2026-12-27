@@ -3,7 +3,7 @@
 > **Private search engine** with dual-path architecture (VPN + Tor), BERT-based intent classification, multi-signal ranking, and constraint-aware query processing.
 
 **Production:** `https://api.oxiverse.com`  
-**Development:** `http://localhost:4000`
+**Development:** `http://localhost:4001` — the `gateway-local` sidecar forwards to the gateway on :4000 inside gluetun's netns. (`localhost:4000` looks bound on Windows but the Docker Desktop forwarder for gluetun-published ports no longer passes traffic; see `services/docker-compose.dev.yml`.)
 
 ---
 
@@ -108,11 +108,11 @@ make dev-up
 # Or manually: cd services && docker compose -f docker-compose.dev.yml up -d --build
 
 # 4. Check health
-curl http://localhost:4000/health
+curl http://localhost:4001/health
 # → "OK"
 
 # 5. Run a search
-curl "http://localhost:4000/search?q=rust+web+framework&limit=3"
+curl "http://localhost:4001/search?q=rust+web+framework&limit=3"
 ```
 
 ### Makefile Commands

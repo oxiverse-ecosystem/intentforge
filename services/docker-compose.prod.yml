@@ -306,7 +306,9 @@ services:
       - tunnel
     # Runs on the bridge network, NOT in gluetun's netns, so VPN rotations
     # cannot drop the tunnel. The sidecar keeps the dashboard route URL
-    # http://localhost:4000 working via the gateway's published host port.
+    # http://localhost:4000 working by forwarding container-to-container
+    # to the gluetun service DNS name (host-published port path is
+    # unreliable under VPN routing — see cloudflared/origin-proxy.sh).
     extra_hosts:
       - "host.docker.internal:host-gateway"
     env_file:
