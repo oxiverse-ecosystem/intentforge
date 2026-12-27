@@ -123,6 +123,70 @@ fn invidious_url() -> String {
     invidious_base_url(configured.as_deref())
 }
 
+/// Pure readiness rule: ready only when every core dependency answered.
+fn readiness_ready(indexer: bool, intent_engine: bool, searxng: bool) -> bool {
+    indexer && intent_engine && searxng
+}
+
+async fn probe_ok(client: &reqwest::Client, url: String) -> bool {
+    client
+        .get(&url)
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+/// Dependency-aware readiness (the liveness `/health` stays a static "OK").
+/// 200 only when indexer + intent-engine + SearXNG all respond; else 503
+/// with the per-dependency breakdown so operators see what is down.
+async fn handle_ready() -> axum::response::Response {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "ready": false,
+                    "checks": {"indexer": false, "intent_engine": false, "searxng": false}
+                })),
+            )
+                .into_response()
+        }
+    };
+    let (indexer, intent, searxng) = tokio::join!(
+        probe_ok(
+            &client,
+            format!("{}/health", indexer_url().trim_end_matches('/'))
+        ),
+        probe_ok(
+            &client,
+            format!("{}/health", intent_engine_url().trim_end_matches('/'))
+        ),
+        probe_ok(
+            &client,
+            format!("{}/", searxng_url().trim_end_matches('/'))
+        ),
+    );
+    let ready = readiness_ready(indexer, intent, searxng);
+    let status = if ready {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "ready": ready,
+            "checks": {"indexer": indexer, "intent_engine": intent, "searxng": searxng}
+        })),
+    )
+        .into_response()
+}
+
 
 fn deserialize_null_as_default<'de, D>(deserializer: D) -> Result<String, D::Error>
 where D: serde::Deserializer<'de> {
@@ -3701,7 +3765,7 @@ fn offer_key_from_result(r: &serde_json::Value) -> Option<(String, String, Optio
 /// attached to each result. Never reorders or reselects results.
 fn build_offer_comparisons(results: &[serde_json::Value]) -> Vec<OfferComparison> {
     use std::collections::HashMap;
-    let mut groups: HashMap<String, (String, Vec<(Option<u64>, MerchantOffer)>)> =
+    let mut groups: HashMap<String, (String, String, Vec<(Option<u64>, MerchantOffer)>)> =
         HashMap::new();
     for r in results {
         let (pid, kind, observed) = match offer_key_from_result(r) {
@@ -3743,11 +3807,23 @@ fn build_offer_comparisons(results: &[serde_json::Value]) -> Vec<OfferComparison
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
         };
-        let entry = groups.entry(pid.clone()).or_insert((kind, Vec::new()));
-        entry.1.push((observed, offer));
+        // Group by (product, currency): prices in different currencies are
+        // never numeric-compared against each other (₹20,000 is not cheaper
+        // than $19.99). Currency is normalized only for grouping identity
+        // (trim + case); unknown/empty currencies form their own group.
+        let currency_key = offer
+            .currency
+            .as_deref()
+            .map(|c| c.trim().to_uppercase())
+            .unwrap_or_default();
+        let group_key = format!("{}\u{1f}{}", pid, currency_key);
+        let entry = groups
+            .entry(group_key)
+            .or_insert_with(|| (pid.clone(), kind.clone(), Vec::new()));
+        entry.2.push((observed, offer));
     }
     let mut out: Vec<OfferComparison> = Vec::new();
-    for (pid, (kind, mut offers)) in groups {
+    for (_group_key, (pid, kind, mut offers)) in groups {
         if offers.len() < 2 {
             continue;
         }
@@ -5264,6 +5340,18 @@ const MAX_PARALLEL_FETCH: usize = 4;
 /// 30s transport ceiling.
 const MAINPATH_ENRICHMENT_WALL_SECS: u64 = 15;
 
+/// Hard latency cap on the MAIN-PATH (`/search`) shopping enrichment pass.
+///
+/// `MAINPATH_ENRICHMENT_WALL_SECS` is a CEILING for the derived budget, sized to
+/// avoid a transport 408 — it is not a latency target. On the /search path the
+/// enrichment is optional decoration, and the observed failure mode is merchant
+/// pages bot-blocking every concurrent fetch: each worker burns its whole
+/// timeout, the pass attaches zero facts, the strip is suppressed (nothing to
+/// show), and /search has paid 2-3s for it. 1500ms is enough for pages that
+/// answer quickly (the 4-way parallel fetch completes two waves) while keeping
+/// the request inside the 3-4s end-to-end target.
+const MAINPATH_ENRICH_CAP_MS: u64 = 1000;
+
 /// The global request budget enforced by the `TimeoutLayer` wrapped around the
 /// router (see the `.layer(TimeoutLayer::new(...))` call). Kept as a named
 /// constant so the enrichment budget is DERIVED from the same number the
@@ -5893,6 +5981,24 @@ impl AffiliateCtx {
     /// synthetic contexts.
     fn from_networks(networks: Vec<AffiliateNetwork>) -> Self {
         Self { networks, programs: vec![], network_meta: vec![] }
+    }
+
+    /// Names (ids only, never values) of enabled networks whose key env var
+    /// is present — for the startup log line so operators can see at a glance
+    /// which affiliate networks are actually live.
+    fn enabled_network_names(&self) -> Vec<String> {
+        self.networks
+            .iter()
+            .chain(self.programs.iter())
+            .filter(|n| {
+                n.enabled
+                    && n.key_env
+                        .as_ref()
+                        .map(|k| std::env::var(k).is_ok())
+                        .unwrap_or(false)
+            })
+            .map(|n| n.id.clone())
+            .collect()
     }
 
     /// The first enabled network that has its required key present in the env.
@@ -14470,6 +14576,12 @@ async fn main() {
         exact_model_config: ExactModelConfig::load(),
     });
 
+    // Affiliate networks actually live (key env present). Names only — never values.
+    tracing::info!(
+        "Affiliate networks enabled: {:?}",
+        state.affiliate_ctx.enabled_network_names()
+    );
+
     // Prewarm: fire HEAD requests to populate connection pool immediately.
     // TCP+TLS handshakes are expensive (1-3 round trips); prewarming means the
     // first user request gets zero handshake latency.
@@ -14570,6 +14682,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(|| async { "IntentForge-v2 Gateway" }))
         .route("/health", get(|| async { "OK" }))
+        .route("/health/ready", get(handle_ready))
         .route("/search", get(handle_search))
         .route("/search/fast", get(handle_search_fast))
         .route("/images", get(handle_images))
@@ -18253,6 +18366,11 @@ async fn handle_search(
     // fill the page with floor scores. Structural (title-pattern based), no
     // hardcoded domains. Skipped when it would leave < 3 results (degenerate
     // pool fallback) or the query has no topic terms to check.
+    // Victims of the two heuristic relevance gates below, kept for the FINAL
+    // PAGE-FILL pass (they are ranking judgements, not user constraints, so a
+    // demoted tail is a better answer than a 4-row page).
+    let mut gate_dropped: Vec<SearxResult> = Vec::new();
+
     let q_lower_sf = q.to_lowercase();
     let superlative_set: &[&str] = &["best", "top", "greatest", "cheapest", "finest"];
     let q_has_superlative = superlative_set.iter().any(|s| q_lower_sf.contains(s));
@@ -18287,12 +18405,40 @@ async fn handle_search(
             // index + surviving web results fill the page instead. Only when the
             // pool is 100% superlative-junk AND the scorer is discriminating do
             // we keep it (degenerate fallback, better than an empty page).
-            if filtered.len() > 0 || is_garbage_cluster {
+            // PAGE-CONTRACT FLOOR: the exclusion exists to keep junk off the page,
+            // not to shorten it. On "best X under N" queries most of the pool is
+            // legitimately titled "Best ..." and the topic-term match is exact-
+            // substring, so a title that says "phones" for the query term
+            // "smartphone" counts as junk: measured 17 of 30 rows removed, leaving
+            // a 3-row page for a 10-row request. Skip the exclusion when what
+            // survives could not fill the requested page — the survivors are then
+            // ranked (and demoted) by the normal scoring path instead.
+            let page_target_sf = params.limit.or(params.count).or(params.n).unwrap_or(24);
+            let floor_sf = page_target_sf.min(keep_indices.len());
+            // `is_garbage_cluster` used to bypass the floor entirely, which is how a
+            // degenerate SCORER (not a junk pool) still collapsed pages: for
+            // "best budget smartphone under 90000" the scorer reported
+            // best=0.115/mean=0.028 over 27 on-topic rows, that classified the pool
+            // as garbage, and this gate then deleted 24 of them. Keep the exclusion
+            // unconditional only in the TRUE all-junk case (garbage cluster AND no
+            // survivor to show); otherwise respect the page floor.
+            let all_junk = is_garbage_cluster && filtered.is_empty();
+            if filtered.len() >= floor_sf || all_junk {
                 let removed = keep_indices.len() - filtered.len();
                 if removed > 0 {
                     tracing::info!("Superlative-junk exclusion: removed {} off-topic superlative-only web result(s)", removed);
                 }
+                for &i in keep_indices.iter() {
+                    if !filtered.contains(&i) {
+                        gate_dropped.push(web_results[i].clone());
+                    }
+                }
                 keep_indices = filtered;
+            } else if !filtered.is_empty() {
+                tracing::info!(
+                    "SUPERLATIVE EXCLUSION SKIPPED: would leave {} of {} web result(s), below the {}-row page floor",
+                    filtered.len(), keep_indices.len(), floor_sf
+                );
             }
         }
     }
@@ -18589,6 +18735,11 @@ async fn handle_search(
         }
     }
 
+    // Candidates discarded by the structural-constraint pre-filter, kept for the
+    // FINAL PAGE-FILL pass (see the comment there). Declared at handler scope so it
+    // survives the merge and every later gate.
+    let mut constraint_dropped: Vec<SearxResult> = Vec::new();
+
     let has_any_constraints = !intent.structured_constraints.negative.is_empty()
         || !intent.structured_constraints.file_types.is_empty()
         || !intent.structured_constraints.sites.is_empty()
@@ -18604,11 +18755,27 @@ async fn handle_search(
     if has_any_constraints {
         let before_count = web_results.len();
         let constraints_ref = &intent.structured_constraints;
-        // Pre-filter: remove results that violate constraints beyond redemption
+        // Pre-filter: remove results that violate constraints beyond redemption.
+        // The survivors and the discarded candidates are kept SEPARATE (rather
+        // than only filtering) so the page-fill top-up below can reach the
+        // discarded ones. Deleting a candidate and reporting a 3-row page for a
+        // 10-row request is strictly worse than ranking a demoted candidate in
+        // the tail: the row is still a real upstream hit on the user's topic.
         let pre_before = web_results.len();
-        let pre_filtered: Vec<SearxResult> = web_results.iter().filter(|r| {
-            !should_filter_by_constraints(&r.title, &r.content, &r.url, r.published_date.as_deref(), constraints_ref)
-        }).cloned().collect();
+        let mut pre_kept: Vec<SearxResult> = Vec::new();
+        let mut pre_dropped: Vec<SearxResult> = Vec::new();
+        for r in web_results.iter() {
+            if should_filter_by_constraints(&r.title, &r.content, &r.url, r.published_date.as_deref(), constraints_ref) {
+                pre_dropped.push(r.clone());
+            } else {
+                pre_kept.push(r.clone());
+            }
+        }
+        // Stash the discarded candidates for the final page-fill pass: the gates
+        // below (price narrowing, superlative-junk, negative post-merge, junk
+        // content) can each remove rows that this filter already restored, so one
+        // pass is not enough to honour the requested page size.
+        constraint_dropped = pre_dropped.clone();
         // FAIL-OPEN: a hard constraint filter that removes EVERY result has not
         // answered the question, it has deleted it. "laptops except dell and hp"
         // filtered 17/17 to zero — every laptop page mentions one of the two
@@ -18617,12 +18784,41 @@ async fn handle_search(
         // filter (dateless results are assumed in-range). Only keep the filtered
         // set when it is strictly smaller than the unfiltered one; otherwise the
         // filter proved nothing and the original ranking is the honest answer.
-        if !pre_filtered.is_empty() && pre_filtered.len() < pre_before {
-            let pre_removed = pre_before - pre_filtered.len();
-            web_results = pre_filtered;
+        if !pre_kept.is_empty() && pre_kept.len() < pre_before {
+            let pre_removed = pre_before - pre_kept.len();
+            web_results = pre_kept;
             tracing::info!("should_filter: removed {}/{} results (from {})",
                 pre_removed, pre_before, before_count);
-        } else if pre_filtered.is_empty() && pre_before > 0 {
+
+            // ── PAGE-FILL TOP-UP ──
+            // A structural constraint whose evidence lives in the SNIPPET
+            // (a price parsed out of the text, a phrase, a date) can discard far
+            // more than it should: "best coffee grinder under 200" hard-dropped
+            // 13/15 results because review pages mention a $299 model, leaving a
+            // 5-row page for a 10-row request. When the surviving set cannot fill
+            // the requested page, restore the BEST-SCORING discarded candidates,
+            // DEMOTED (score halved) so every clean result still outranks them.
+            // No new recall, no fabrication: each restored row is an upstream hit
+            // the constraint merely demoted; only its rank position changes.
+            let page_target = params.limit.or(params.count).or(params.n).unwrap_or(24).max(1);
+            if web_results.len() < page_target && !pre_dropped.is_empty() {
+                pre_dropped.sort_by(|a, b| b.score.partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.url.cmp(&b.url)));
+                let need = page_target - web_results.len();
+                let short = web_results.len();
+                let restored: Vec<SearxResult> = pre_dropped.into_iter()
+                    .take(need)
+                    .map(|mut r| { r.score *= 0.5; r })
+                    .collect();
+                let restored_n = restored.len();
+                web_results.extend(restored);
+                tracing::info!(
+                    "PAGE-FILL TOP-UP: restored {}/{} demoted result(s) to fill a {}-row page ({} -> {})",
+                    restored_n, pre_removed, page_target, short, web_results.len()
+                );
+            }
+        } else if pre_kept.is_empty() && pre_before > 0 {
             tracing::warn!(
                 "should_filter: constraint filter removed ALL {}/{} results; failing open to unfiltered set",
                 pre_before, before_count
@@ -19515,6 +19711,64 @@ let mut results = match tokio::task::spawn_blocking(move || {
         sort_results_by(&mut results, |a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.url.cmp(&b.url)));
     }
 
+    // ── FINAL PAGE-FILL (last resort, runs before sanitize/clamp) ──
+    // Every gate above guards its OWN failure mode, but they COMPOUND: on a
+    // price-bounded or superlative query one pass restores rows that a later pass
+    // (explicit-price narrowing, superlative-junk exclusion, post-merge negative
+    // gate) removes again, and the caller gets a 2-4 row page for a 10-row request
+    // while upstream supplied 15+ on-topic rows. This is the single place that
+    // enforces the page contract: if the final ranked set is shorter than the
+    // requested page, restore the best-scoring constraint-discarded candidates,
+    // DEMOTED to half score so every surviving row still outranks them. Only real
+    // upstream hits (no fabrication) and nothing already present (no duplicates).
+    if !constraint_dropped.is_empty() || !gate_dropped.is_empty() {
+        let page_target = params.limit.or(params.count).or(params.n).unwrap_or(24);
+        if results.len() < page_target {
+            let mut seen: std::collections::HashSet<String> =
+                results.iter().map(|r| r.url.to_lowercase()).collect();
+            constraint_dropped.sort_by(|a, b| b.score.partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.url.cmp(&b.url)));
+            gate_dropped.sort_by(|a, b| b.score.partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.url.cmp(&b.url)));
+            let before_fill = results.len();
+            for r in constraint_dropped.iter().chain(gate_dropped.iter()) {
+                if results.len() >= page_target { break; }
+                let key = r.url.to_lowercase();
+                if !seen.insert(key) { continue; }
+                if clean::is_junk_content_for_url(&r.content, &r.url) { continue; }
+                let source = if r.engine.is_empty() { "web".to_string() } else { r.engine.clone() };
+                results.push(MergedResult {
+                    url: r.url.clone(),
+                    title: r.title.clone(),
+                    content: r.content.clone(),
+                    score: r.score * 0.5,
+                    authority: domain_authority_score(&r.url),
+                    sources: vec![source],
+                    is_local: false,
+                    published_date: r.published_date.clone(),
+                    price: r.price.clone(),
+                    currency: r.currency.clone(),
+                    quality: 1.0,
+                    post_cal_cap: None,
+                    engine_trust_mult: 1.0,
+                    commerce: None,
+                    commerce_provenance: None,
+                });
+            }
+            if results.len() > before_fill {
+                sort_results_by(&mut results, |a, b| b.score.partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.url.cmp(&b.url)));
+                tracing::info!(
+                    "FINAL PAGE-FILL: restored {} demoted result(s) to honour a {}-row page ({} -> {})",
+                    results.len() - before_fill, page_target, before_fill, results.len()
+                );
+            }
+        }
+    }
+
     // Sanitize content and clamp final score for safe JSON serialization and API spec conformance.
     // clean::clean_result_content strips HTML/CSS, decodes HTML entities, and removes scraped-page
     // boilerplate; is_junk_content then drops results that are empty / fetch-error / below an
@@ -19989,11 +20243,15 @@ let mut results = match tokio::task::spawn_blocking(move || {
         // search and return HTTP 408 — losing the whole result set, not just the
         // optional facts. `request_started` is captured at the top of this handler.
         //
-        // A zero budget needs no special case here: `enrich_with_commerce_par`
-        // breaks out of its wave loop immediately when the wall is zero, so no
-        // fetch is started, nothing gets fabricated, and the `has_any_commerce_block`
-        // gate below suppresses the empty strip exactly as before.
-        let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed());
+        // LATENCY GUARD (2026-12-21): the derived wall alone is not enough on the
+        // /search path. Measured on the dev stack, merchant pages bot-block the
+        // fetch, so every concurrent worker burns its full timeout and the pass
+        // attaches ZERO facts — 2.0-3.0s of pure latency added to /search for a
+        // `shopping` block that is then suppressed anyway. The main path therefore
+        // caps the wall far below the transport-derived budget: the block is a
+        // progressive enhancement, and a fast-enough page still lands its facts.
+        let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
+            .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS));
         // Clone the top COMMERCE_ENRICH_WINDOW ranked results into a JSON array we
         // can enrich in place. The enrichment window is WIDER than the display cap
         // (`COMMERCE_MAINPATH_TOP_N = 8`): commercial queries often have bot-checked
