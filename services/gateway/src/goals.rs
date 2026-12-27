@@ -450,7 +450,7 @@ fn generate_questions(goal: &str, _intent: &str) -> Vec<Question> {
 // ─── Roadmap Generator ──────────────────────────────────────────────
 
 fn generate_roadmap(goal: &str, answers: &[UserAnswer], resources: &[Resource]) -> Roadmap {
-    let goal_lower = goal.to_lowercase();
+    let _goal_lower = goal.to_lowercase();
 
     fn answer_for<'a>(answers: &'a [UserAnswer], qid: usize) -> Option<&'a str> {
         answers.iter().find(|a| a.question_id == qid)
@@ -468,29 +468,56 @@ fn generate_roadmap(goal: &str, answers: &[UserAnswer], resources: &[Resource]) 
         _ => (12, 4),
     };
 
+    let buffer_per_phase: u32 = if hours_str.starts_with("1-5") {
+        10
+    } else if hours_str.starts_with("20+") {
+        4
+    } else {
+        7
+    };
+
     let weeks_per_phase = (total_weeks / num_phases as u32).max(1);
     let now_days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64 / 86400;
 
-    let total_buffer: u32 = num_phases as u32 * 7;
+    let total_buffer: u32 = num_phases as u32 * buffer_per_phase;
+
+    let specifics_points: Vec<String> = answer_for(answers, 3)
+        .map(split_into_points)
+        .unwrap_or_default();
+    let mut used_urls = std::collections::HashSet::new();
 
     let phases: Vec<Phase> = (0..num_phases).map(|i| {
         let start = now_days + (i as i64 * weeks_per_phase as i64 * 7);
         let end = start + (weeks_per_phase as i64 * 7);
-        let buf_end = end + 7;
+        let buf_end = end + buffer_per_phase as i64;
 
         let dl = crate::format_ymd(crate::days_to_ymd(end));
         let buf_dl = crate::format_ymd(crate::days_to_ymd(buf_end));
 
+        let phase_hints: Vec<String> = if specifics_points.is_empty() {
+            Vec::new()
+        } else {
+            let per = specifics_points.len().div_ceil(num_phases.max(1));
+            specifics_points.iter().skip(i * per).take(per).cloned().collect()
+        };
+
+        let phase_resources = curate_resources_for_phase(
+            i,
+            num_phases,
+            resources,
+            goal,
+            &phase_hints,
+            &mut used_urls,
+        );
+
         let (title, raw_desc, objectives, deliverables, ctype) = phase_content(
-            i, num_phases, goal, answers,
+            i, num_phases, goal, answers, &phase_resources,
         );
 
         let desc = truncate_at_word_boundary(&raw_desc, 180);
-
-        let phase_resources = curate_resources(i, num_phases, resources, goal);
 
         Phase {
             id: i + 1,
@@ -498,7 +525,7 @@ fn generate_roadmap(goal: &str, answers: &[UserAnswer], resources: &[Resource]) 
             description: desc,
             duration_weeks: weeks_per_phase as u32,
             deadline: format!("{} (buffer: {})", dl, buf_dl),
-            buffer_days: 7,
+            buffer_days: buffer_per_phase,
             objectives,
             resources: phase_resources,
             deliverables,
@@ -530,11 +557,140 @@ fn generate_roadmap(goal: &str, answers: &[UserAnswer], resources: &[Resource]) 
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct LlmPhaseRefinement {
+    id: usize,
+    description: Option<String>,
+    objectives: Option<Vec<String>>,
+    deliverables: Option<Vec<String>>,
+}
+
+/// Pure validation & application of optional local open-source LLM refinements.
+/// Preserves phase count, IDs, deadlines, buffers, completion_type, and verified
+/// free resources from the deterministic algorithmic roadmap.
+fn apply_llm_refinements(roadmap: &mut Roadmap, raw_json: &str) -> bool {
+    let trimmed = raw_json.trim();
+    let json_slice = if let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if start < end { &trimmed[start..=end] } else { return false; }
+    } else {
+        return false;
+    };
+
+    let Ok(items) = serde_json::from_str::<Vec<LlmPhaseRefinement>>(json_slice) else {
+        return false;
+    };
+    if items.len() != roadmap.phases.len() {
+        return false;
+    }
+
+    for (phase, item) in roadmap.phases.iter_mut().zip(items.iter()) {
+        if phase.id != item.id {
+            return false;
+        }
+        if let Some(desc) = item.description.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            phase.description = truncate_at_word_boundary(desc, 180);
+        }
+        if let Some(objs) = item.objectives.as_ref() {
+            let clean: Vec<String> = objs.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(5).collect();
+            if !clean.is_empty() {
+                phase.objectives = clean;
+            }
+        }
+        if let Some(dels) = item.deliverables.as_ref() {
+            let clean: Vec<String> = dels.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(4).collect();
+            if !clean.is_empty() {
+                phase.deliverables = clean;
+            }
+        }
+    }
+    true
+}
+
+/// Optional local open-source LLM enrichment (e.g., Ollama / llama.cpp / vLLM).
+/// Algorithm-first: if `GOALS_LLM_URL` is unset or the LLM fails/times out,
+/// the deterministic algorithmic roadmap is kept unchanged.
+async fn enhance_roadmap_with_llm(
+    client: &reqwest::Client,
+    goal: &str,
+    roadmap: &mut Roadmap,
+) {
+    let endpoint = match std::env::var("GOALS_LLM_URL") {
+        Ok(u) if !u.trim().is_empty() => u.trim().to_string(),
+        _ => return,
+    };
+    let model = std::env::var("GOALS_LLM_MODEL")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "qwen2.5:7b".to_string());
+    let timeout_ms: u64 = std::env::var("GOALS_LLM_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8000);
+
+    let phase_summary: Vec<serde_json::Value> = roadmap
+        .phases
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "title": p.title,
+                "duration_weeks": p.duration_weeks,
+                "resources": p.resources.iter().map(|r| &r.title).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+
+    let prompt = format!(
+        "Refine this roadmap for goal: '{}'. Return ONLY a JSON array matching these phases (keep exact ids): {}. Each object must have: id, description (<=160 chars), objectives (2-4 concrete free/open-source action items), deliverables (1-2 concrete outputs).",
+        goal,
+        serde_json::to_string(&phase_summary).unwrap_or_default()
+    );
+
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": "You are a concise technical mentor. Output valid JSON array only, no markdown." },
+            { "role": "user", "content": prompt }
+        ],
+        "temperature": 0.3,
+        "stream": false
+    });
+
+    match client
+        .post(&endpoint)
+        .json(&body)
+        .timeout(std::time::Duration::from_millis(timeout_ms))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(j) = resp.json::<serde_json::Value>().await {
+                let content = j
+                    .pointer("/choices/0/message/content")
+                    .or_else(|| j.pointer("/message/content"))
+                    .and_then(|v| v.as_str());
+                if let Some(text) = content {
+                    if !apply_llm_refinements(roadmap, text) {
+                        tracing::warn!("goals: local LLM returned invalid roadmap refinement; keeping algorithmic roadmap");
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            tracing::warn!("goals: local LLM returned status {}; keeping algorithmic roadmap", resp.status());
+        }
+        Err(e) => {
+            tracing::warn!("goals: local LLM unreachable ({}); keeping algorithmic roadmap", e);
+        }
+    }
+}
+
 fn phase_content(
     idx: usize,
     total: usize,
     goal: &str,
     answers: &[UserAnswer],
+    phase_resources: &[Resource],
 ) -> (String, String, Vec<String>, Vec<String>, String) {
     // Roadmap content is derived from REAL STATE only:
     //   - the user's own goal text,
@@ -570,10 +726,33 @@ fn phase_content(
         .map(|t| t.to_string())
         .collect();
     let topic_phrase = if goal_terms.is_empty() {
-        goal_short.to_string()
+        goal_short.clone()
     } else {
         goal_terms.join(" ")
     };
+
+    // Partition the user's Q3 specifics points ACROSS phases (sequential
+    // chunks) so no two phases repeat the same objectives verbatim.
+    // Previously every phase received the full specifics list, making all
+    // middle phases identical.
+    let specifics_points: Vec<String> = match specifics {
+        Some(s) => split_into_points(s),
+        None => Vec::new(),
+    };
+    let phase_points: Vec<String> = if specifics_points.is_empty() {
+        Vec::new()
+    } else {
+        let per = specifics_points.len().div_ceil(total.max(1));
+        specifics_points.iter().skip(idx * per).take(per).cloned().collect()
+    };
+
+    // Objectives anchored on THIS phase's own curated resources (distinct
+    // per phase by construction via curate_resources interleaving).
+    let resource_objectives: Vec<String> = phase_resources
+        .iter()
+        .take(2)
+        .map(|r| format!("Work through '{}'.", r.title))
+        .collect();
 
     let (title, desc, objs, dels, ctype) = if idx == 0 {
         let title = format!("Phase 1: Plan & Begin '{}'", goal_short);
@@ -587,10 +766,10 @@ fn phase_content(
                 goal_short
             ),
         };
-        let mut objs = match specifics {
-            Some(s) => split_into_points(s),
-            None => Vec::new(),
-        };
+        let mut objs = phase_points.clone();
+        if let Some(r) = phase_resources.first() {
+            objs.push(format!("Start with '{}'.", r.title));
+        }
         // Guarantee >=2 concrete objectives anchored on the goal's own subject.
         objs.push(format!("Define the scope and success criteria for '{}'.", topic_phrase));
         objs.push(format!("Set up the foundation (environment, plan, first skeleton) before building '{}'.", topic_phrase));
@@ -610,8 +789,12 @@ fn phase_content(
             Some(v) => vec![format!("Achieve your stated goal: {}", v)],
             None => Vec::new(),
         };
+        objs.extend(phase_points.iter().cloned());
         objs.push(format!("Polish, test, and package '{}' for delivery.", topic_phrase));
         objs.push(format!("Verify '{}' meets the success criteria you set in Phase 1.", topic_phrase));
+        if let Some(r) = phase_resources.first() {
+            objs.push(format!("Final reference check: '{}'.", r.title));
+        }
         let mut dels = match vision {
             Some(v) => vec![format!("Deliverable: {}", v)],
             None => Vec::new(),
@@ -619,22 +802,56 @@ fn phase_content(
         dels.push(format!("A finished, shippable result for '{}'.", topic_phrase));
         (title, desc, objs, dels, "final_delivery".to_string())
     } else {
-        let title = format!("Phase {}: Progress on '{}'", idx + 1, goal_short);
-        let desc = match specifics {
-            Some(s) => format!("Continue '{}'. Focus areas you named: '{}'.", goal_short, s),
-            None => format!("Continue making progress on '{}'. You set the focus for this phase.", goal_short),
+        // Middle phases: stage-specific scaffolding by relative position
+        // (first/middle/last third of the middle phases), this phase's
+        // partitioned specifics points, and objectives anchored on this
+        // phase's own resources — so no two middle phases are identical.
+        let middle_total = total.saturating_sub(2).max(1);
+        let middle_idx = idx.saturating_sub(1);
+        let stage = (middle_idx * 3 / middle_total).min(2);
+        let (stage_title, stage_desc, stage_objs, stage_del): (&str, &str, Vec<String>, String) = match stage {
+            0 => (
+                "Build the Foundations",
+                "Deepen your grip on the core of this goal before moving fast.",
+                vec![
+                    format!("Work through the fundamentals of '{}' in depth this phase (core concepts, vocabulary, and standard tools).", topic_phrase),
+                    format!("Complete a first small, end-to-end piece of '{}' that you can show and judge.", topic_phrase),
+                ],
+                format!("A working fundamental piece of '{}', plus notes on what to improve next.", topic_phrase),
+            ),
+            1 => (
+                "Apply & Build",
+                "Put the foundations to work on the main body of the goal.",
+                vec![
+                    format!("Build the main body of '{}' incrementally, keeping each step reviewable.", topic_phrase),
+                    format!("Checkpoint: compare the current state of '{}' against your Phase 1 success criteria and adjust course.", topic_phrase),
+                ],
+                format!("The main body of '{}' in a reviewable state.", topic_phrase),
+            ),
+            _ => (
+                "Strengthen & Rehearse",
+                "Strengthen the weak spots and rehearse the whole thing end-to-end.",
+                vec![
+                    format!("Strengthen the weakest parts of '{}' found at the last checkpoint.", topic_phrase),
+                    format!("Rehearse the complete '{}' end-to-end under realistic conditions.", topic_phrase),
+                ],
+                format!("A strengthened, rehearsed '{}' ready for final polish.", topic_phrase),
+            ),
         };
-        let mut objs = match specifics {
-            Some(s) => split_into_points(s),
-            None => Vec::new(),
+        let title = format!("Phase {}: {} '{}'", idx + 1, stage_title, goal_short);
+        let desc = if phase_points.is_empty() {
+            format!("{} Focus: '{}'.", stage_desc, goal_short)
+        } else {
+            format!("{} This phase focuses on: {}.", stage_desc, phase_points.join("; "))
         };
-        objs.push(format!("Build the core of '{}' this phase (incremental, reviewable work).", topic_phrase));
-        objs.push(format!("Validate progress on '{}' with a checkpoint before moving on.", topic_phrase));
+        let mut objs = phase_points.clone();
+        objs.extend(resource_objectives.iter().cloned());
+        objs.extend(stage_objs);
         let mut dels = match vision {
             Some(v) => vec![format!("Step toward: {}", v)],
             None => Vec::new(),
         };
-        dels.push(format!("Tangible output advancing '{}'.", topic_phrase));
+        dels.push(stage_del);
         (title, desc, objs, dels, "checkpoint".to_string())
     };
 
@@ -656,20 +873,87 @@ fn split_into_points(text: &str) -> Vec<String> {
     if parts.is_empty() {
         return vec![trimmed.to_string()];
     }
-    parts.into_iter().take(4).collect()
+    parts.into_iter().take(12).collect()
 }
 
 
 
-fn curate_resources(phase: usize, total: usize, search_resources: &[Resource], goal: &str) -> Vec<Resource> {
+fn score_resource_for_phase(
+    res: &Resource,
+    phase: usize,
+    total: usize,
+    hint_tokens: &[String],
+) -> f32 {
+    let text = format!("{} {}", res.title, res.description).to_lowercase();
+    let mut score = 0.0_f32;
+
+    if phase == 0 {
+        match res.resource_type.as_str() {
+            "encyclopedia" | "open_course" | "documentation" => score += 2.0,
+            "repository" => score += 1.0,
+            _ => {}
+        }
+        for kw in ["intro", "introduction", "getting started", "beginner", "fundamental", "basic", "overview", "guide", "roadmap", "awesome"] {
+            if text.contains(kw) {
+                score += 1.2;
+            }
+        }
+    } else if phase + 1 >= total {
+        match res.resource_type.as_str() {
+            "paper" | "repository" | "documentation" => score += 2.0,
+            _ => score += 0.5,
+        }
+        for kw in ["production", "testing", "deploy", "benchmark", "architecture", "best practice", "advanced", "case study"] {
+            if text.contains(kw) {
+                score += 1.2;
+            }
+        }
+    } else {
+        match res.resource_type.as_str() {
+            "repository" | "documentation" | "open_course" | "video" => score += 1.8,
+            "paper" => score += 1.0,
+            _ => score += 0.6,
+        }
+    }
+
+    for tok in hint_tokens {
+        if text.contains(tok.as_str()) {
+            score += 1.5;
+        }
+    }
+
+    score
+}
+
+fn curate_resources_for_phase(
+    phase: usize,
+    total: usize,
+    search_resources: &[Resource],
+    goal: &str,
+    phase_hints: &[String],
+    used_urls: &mut std::collections::HashSet<String>,
+) -> Vec<Resource> {
     if !search_resources.is_empty() {
-        // Interleave top results across phases so earlier phases don't monopolize top search results
-        // and later phases don't receive low-ranked / irrelevant search results!
+        let hint_tokens: Vec<String> = phase_hints
+            .iter()
+            .flat_map(|h| h.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(|s| s.to_string()).collect::<Vec<_>>())
+            .filter(|t| t.len() >= 3)
+            .collect();
+
+        let mut scored: Vec<(usize, f32)> = search_resources
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !used_urls.contains(&normalize_resource_url(&r.url)))
+            .map(|(idx, r)| (idx, score_resource_for_phase(r, phase, total, &hint_tokens)))
+            .collect();
+
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
         let mut phase_res = Vec::new();
-        let mut idx = phase;
-        while idx < search_resources.len() && phase_res.len() < 3 {
-            phase_res.push(search_resources[idx].clone());
-            idx += total;
+        for (idx, _) in scored.into_iter().take(3) {
+            let r = search_resources[idx].clone();
+            used_urls.insert(normalize_resource_url(&r.url));
+            phase_res.push(r);
         }
         if !phase_res.is_empty() {
             return phase_res;
@@ -677,26 +961,55 @@ fn curate_resources(phase: usize, total: usize, search_resources: &[Resource], g
     }
 
     // No curated resources were found from the live search for this goal.
-    // Rather than fabricate descriptions that pretend these are vetted guides,
-    // emit honest web-search links built from the goal text itself. The URL is
-    // derived real state (a real search query); the description states what the
-    // link actually is — not what we imagine the page contains.
+    // Emit free, open-source, privacy-respecting search links (never Google)
+    // derived from the goal text itself.
     let encoded = urlencoding::encode(goal);
-    let search_desc = format!(
-        "Open web search for '{}' (no curated source matched; results are unfiltered).",
+    let open_desc = format!(
+        "Free open-source search for '{}' (no live results cached; explores open knowledge).",
         goal
     );
     match phase {
         0 => vec![
-            Resource { title: format!("Getting Started: {}", goal), url: format!("https://www.google.com/search?q=get+started+with+{}", encoded), resource_type: "search".to_string(), description: search_desc.clone() },
-            Resource { title: "Best Practices & Prerequisites".to_string(), url: format!("https://www.google.com/search?q={}+best+practices+tutorial", encoded), resource_type: "search".to_string(), description: search_desc.clone() },
+            Resource {
+                title: format!("Open Encyclopedia & Concepts: {}", goal),
+                url: format!("https://en.wikipedia.org/w/index.php?search={}", encoded),
+                resource_type: "encyclopedia".to_string(),
+                description: open_desc.clone(),
+            },
+            Resource {
+                title: format!("Free Guides & Docs: {}", goal),
+                url: format!("/search?q={}+free+guide+documentation", encoded),
+                resource_type: "search".to_string(),
+                description: open_desc,
+            },
         ],
         1 => vec![
-            Resource { title: "Core Concepts & Fundamentals".to_string(), url: format!("https://www.google.com/search?q={}+core+concepts+guide", encoded), resource_type: "search".to_string(), description: search_desc.clone() },
+            Resource {
+                title: format!("Open-Source Repositories: {}", goal),
+                url: format!("https://github.com/search?q={}&type=repositories", encoded),
+                resource_type: "repository".to_string(),
+                description: open_desc.clone(),
+            },
+            Resource {
+                title: format!("Core Concepts & Open Tutorials: {}", goal),
+                url: format!("/search?q={}+open+source+tutorial", encoded),
+                resource_type: "search".to_string(),
+                description: open_desc,
+            },
         ],
         _ => vec![
-            Resource { title: format!("Advanced Techniques for {}", goal), url: format!("https://www.google.com/search?q=advanced+{}+tutorial+guide", encoded), resource_type: "search".to_string(), description: search_desc.clone() },
-            Resource { title: "Real-world Examples".to_string(), url: format!("https://www.google.com/search?q={}+case+study+example", encoded), resource_type: "search".to_string(), description: search_desc },
+            Resource {
+                title: format!("Open-Access Research Papers: {}", goal),
+                url: format!("https://arxiv.org/search/?query={}&searchtype=all", encoded),
+                resource_type: "paper".to_string(),
+                description: open_desc.clone(),
+            },
+            Resource {
+                title: format!("Open Implementations & Case Studies: {}", goal),
+                url: format!("/search?q={}+architecture+open+source+example", encoded),
+                resource_type: "search".to_string(),
+                description: open_desc,
+            },
         ],
     }
 }
@@ -742,16 +1055,71 @@ async fn classify_goal(client: &reqwest::Client, goal: &str) -> String {
     }
 }
 
-// ─── Resource Search & Commercial Filter ─────────────────────────────
+// ─── Resource Search & Free/Open-Source Filter ───────────────────────
+
+const PAID_OR_PAYWALLED_HOSTS: &[&str] = &[
+    "udemy.com", "pluralsight.com", "skillshare.com", "masterclass.com",
+    "coursera.org", "edx.org", "udacity.com", "codecademy.com",
+    "datacamp.com", "educative.io", "brilliant.org", "domestika.org",
+    "frontendmasters.com", "egghead.io", "laracasts.com", "teamtreehouse.com",
+    "scribd.com", "chegg.com", "coursehero.com", "oreilly.com",
+    "manning.com", "packtpub.com",
+];
+
+const FREE_OPEN_SOURCE_HOSTS: &[&str] = &[
+    "github.com", "gitlab.com", "codeberg.org", "bitbucket.org",
+    "arxiv.org", "openalex.org", "wikipedia.org", "en.wikibooks.org",
+    "wikiversity.org", "developer.mozilla.org", "docs.rs", "doc.rust-lang.org",
+    "docs.python.org", "ocw.mit.edu", "openstax.org", "freecodecamp.org",
+    "khanacademy.org", "theodinproject.com", "fullstackopen.com", "gutenberg.org",
+    "huggingface.co", "pytorch.org", "tensorflow.org", "kubernetes.io",
+    "w3.org", "ietf.org", "gnu.org", "kernel.org", "roadmap.sh",
+    "teachyourselfcs.com", "missing.csail.mit.edu",
+];
+
+fn extract_host(value: &str) -> String {
+    let after_scheme = match value.find("://") {
+        Some(i) => &value[i + 3..],
+        None => value,
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let host = match authority.rfind('@') {
+        Some(i) => &authority[i + 1..],
+        None => authority,
+    };
+    let host = match host.rfind(':') {
+        Some(i) if host[i + 1..].chars().all(|c| c.is_ascii_digit()) => &host[..i],
+        _ => host,
+    };
+    host.trim_end_matches('.').to_lowercase()
+}
+
+fn host_matches_any(host: &str, list: &[&str]) -> bool {
+    let h = host.trim().to_lowercase();
+    list.iter().any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+}
 
 fn is_commercial_or_spam(title: &str, url: &str) -> bool {
     let t_lc = title.to_lowercase();
     let u_lc = url.to_lowercase();
+    let host = extract_host(&u_lc);
+
+    if host_matches_any(&host, PAID_OR_PAYWALLED_HOSTS) {
+        return true;
+    }
+    if host.ends_with("linkedin.com") && u_lc.contains("/learning") {
+        return true;
+    }
 
     let spam_keywords = [
         "services", "write my paper", "essay", "buy", "hire",
-        "agency", "consulting", "price", "discount", "cheap", "assignment help",
-        "for sale", "quote"
+        "agency", "consulting", "price", "pricing", "discount", "cheap",
+        "assignment help", "for sale", "quote", "subscription",
+        "enroll now", "paid course", "coupon", "promo code", "bootcamp",
+        "tuition", "paywall", "members only",
     ];
     for kw in &spam_keywords {
         if t_lc.contains(kw) || u_lc.contains(&format!("/{}/", kw)) || u_lc.contains(&format!("-{}", kw)) {
@@ -759,6 +1127,61 @@ fn is_commercial_or_spam(title: &str, url: &str) -> bool {
         }
     }
     false
+}
+
+fn classify_resource_type(url: &str) -> &'static str {
+    let u = url.to_lowercase();
+    if u.contains("github.com") || u.contains("gitlab.com") || u.contains("codeberg.org") || u.contains("bitbucket.org") {
+        "repository"
+    } else if u.contains("ocw.mit.edu") || u.contains("openstax.org") || u.contains("freecodecamp.org")
+        || u.contains("khanacademy.org") || u.contains("theodinproject.com") || u.contains("fullstackopen.com")
+        || u.contains("roadmap.sh") || u.contains("teachyourselfcs.com")
+    {
+        "open_course"
+    } else if u.contains("arxiv.org") || u.contains("openalex.org") || u.contains("acm.org")
+        || u.contains("ieee.org") || u.contains("semanticscholar.org") || u.contains("plos.org")
+    {
+        "paper"
+    } else if u.contains("wikipedia.org") || u.contains("wikibooks.org") || u.contains("wikiversity.org") {
+        "encyclopedia"
+    } else if u.contains("youtube.com") || u.contains("youtu.be") || u.contains("vimeo.com") || u.contains("invidious") {
+        "video"
+    } else if u.contains("/docs/") || u.contains("/doc/") || u.contains("/api/") || u.contains("/reference/")
+        || u.contains("/manual/") || u.contains("developer.mozilla.org") || u.contains("docs.rs")
+        || u.contains("doc.rust-lang.org") || u.contains("docs.python.org") || u.contains("kubernetes.io")
+    {
+        "documentation"
+    } else {
+        "article"
+    }
+}
+
+fn score_free_resource(res: &Resource, goal_tokens: &[String]) -> f32 {
+    let host = extract_host(&res.url);
+    let mut score = 0.0_f32;
+    if host_matches_any(&host, FREE_OPEN_SOURCE_HOSTS) {
+        score += 3.0;
+    }
+    match res.resource_type.as_str() {
+        "open_course" | "documentation" | "repository" => score += 1.5,
+        "paper" | "encyclopedia" => score += 1.2,
+        "video" => score += 0.8,
+        _ => score += 0.3,
+    }
+    let text_lc = format!("{} {}", res.title, res.description).to_lowercase();
+    for tok in goal_tokens {
+        if text_lc.contains(tok.as_str()) {
+            score += 1.0;
+        }
+    }
+    if !res.description.trim().is_empty() {
+        score += 0.4;
+    }
+    score
+}
+
+fn normalize_resource_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_lowercase()
 }
 
 /// Same-origin search URL, configurable for deployments where the gateway is
@@ -769,6 +1192,183 @@ fn self_search_url() -> String {
         .trim()
         .trim_end_matches('/')
         .to_string()
+}
+
+async fn fetch_gateway_search_resources(client: &reqwest::Client, query: &str) -> Vec<Resource> {
+    let url = format!(
+        "{}/search?q={}&limit=20",
+        self_search_url(),
+        urlencoding::encode(query)
+    );
+    let Ok(r) = client.get(&url).timeout(std::time::Duration::from_secs(12)).send().await else {
+        return vec![];
+    };
+    let Ok(j) = r.json::<serde_json::Value>().await else {
+        return vec![];
+    };
+    let Some(results) = j.get("results").and_then(|r| r.as_array()) else {
+        return vec![];
+    };
+    results
+        .iter()
+        .filter_map(|r| {
+            let title = r.get("title").and_then(|t| t.as_str()).unwrap_or("Untitled").to_string();
+            let url = r.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
+            let content = r.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+            if url.is_empty() || is_commercial_or_spam(&title, &url) {
+                return None;
+            }
+            Some(Resource {
+                title,
+                resource_type: classify_resource_type(&url).to_string(),
+                url,
+                description: truncate_at_word_boundary(&content, 200),
+            })
+        })
+        .collect()
+}
+
+async fn fetch_wikipedia_resources(client: &reqwest::Client, query: &str) -> Vec<Resource> {
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=opensearch&search={}&limit=4&namespace=0&format=json",
+        urlencoding::encode(query)
+    );
+    let Ok(r) = client
+        .get(&url)
+        .header("User-Agent", "IntentForge-Goals/1.0 (open-source)")
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return vec![];
+    };
+    let Ok(j) = r.json::<serde_json::Value>().await else {
+        return vec![];
+    };
+    let Some(arr) = j.as_array() else {
+        return vec![];
+    };
+    if arr.len() < 4 {
+        return vec![];
+    }
+    let titles = arr[1].as_array();
+    let descs = arr[2].as_array();
+    let urls = arr[3].as_array();
+    let (Some(titles), Some(urls)) = (titles, urls) else {
+        return vec![];
+    };
+    titles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let title = t.as_str()?.to_string();
+            let u = urls.get(i)?.as_str()?.to_string();
+            let desc = descs
+                .and_then(|d| d.get(i))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Open encyclopedia overview on Wikipedia.")
+                .to_string();
+            Some(Resource {
+                title,
+                url: u,
+                resource_type: "encyclopedia".to_string(),
+                description: truncate_at_word_boundary(&desc, 200),
+            })
+        })
+        .collect()
+}
+
+async fn fetch_github_resources(client: &reqwest::Client, query: &str) -> Vec<Resource> {
+    let url = format!(
+        "https://api.github.com/search/repositories?q={}+in:name,description,topics&sort=stars&order=desc&per_page=4",
+        urlencoding::encode(query)
+    );
+    let Ok(r) = client
+        .get(&url)
+        .header("User-Agent", "IntentForge-Goals/1.0")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return vec![];
+    };
+    let Ok(j) = r.json::<serde_json::Value>().await else {
+        return vec![];
+    };
+    let Some(items) = j.get("items").and_then(|v| v.as_array()) else {
+        return vec![];
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if item.get("archived").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            let name = item.get("full_name").and_then(|v| v.as_str())?;
+            let html_url = item.get("html_url").and_then(|v| v.as_str())?;
+            let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("Open-source repository on GitHub.");
+            let stars = item.get("stargazers_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some(Resource {
+                title: format!("{} ({}★)", name, stars),
+                url: html_url.to_string(),
+                resource_type: "repository".to_string(),
+                description: truncate_at_word_boundary(desc, 200),
+            })
+        })
+        .collect()
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}", tag);
+    let close = format!("</{}>", tag);
+    let start_idx = block.find(&open)?;
+    let after_open = &block[start_idx + open.len()..];
+    let gt = after_open.find('>')?;
+    let content_start = &after_open[gt + 1..];
+    let end_idx = content_start.find(&close)?;
+    let cleaned = content_start[..end_idx]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(cleaned)
+}
+
+async fn fetch_arxiv_resources(client: &reqwest::Client, query: &str) -> Vec<Resource> {
+    let url = format!(
+        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results=4",
+        urlencoding::encode(query)
+    );
+    let Ok(r) = client
+        .get(&url)
+        .header("User-Agent", "IntentForge-Goals/1.0")
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return vec![];
+    };
+    let Ok(xml) = r.text().await else {
+        return vec![];
+    };
+    xml.split("<entry>")
+        .skip(1)
+        .filter_map(|entry| {
+            let title = extract_xml_tag(entry, "title")?;
+            let id_url = extract_xml_tag(entry, "id")?;
+            let summary = extract_xml_tag(entry, "summary")
+                .unwrap_or_else(|| "Open-access research paper on arXiv.".to_string());
+            if title.is_empty() || id_url.is_empty() {
+                return None;
+            }
+            Some(Resource {
+                title,
+                url: id_url,
+                resource_type: "paper".to_string(),
+                description: truncate_at_word_boundary(&summary, 200),
+            })
+        })
+        .collect()
 }
 
 async fn search_resources(client: &reqwest::Client, goal: &str) -> Vec<Resource> {
@@ -782,53 +1382,60 @@ async fn search_resources(client: &reqwest::Client, goal: &str) -> Vec<Resource>
         }
     }
 
-    let url = format!(
-        "{}/search?q={}&limit=20",
-        self_search_url(),
-        urlencoding::encode(&query)
+    let is_tech_or_research = matches!(
+        domain,
+        "ai-ml" | "mobile" | "web-app" | "api-backend" | "systems" | "devops" | "research" | "learning" | "general-tech"
     );
-    match client.get(&url).timeout(std::time::Duration::from_secs(15)).send().await {
-        Ok(r) => {
-            if let Ok(j) = r.json::<serde_json::Value>().await {
-                if let Some(results) = j.get("results").and_then(|r| r.as_array()) {
-                    let mut resources = Vec::new();
-                    for r in results {
-                        let title = r.get("title").and_then(|t| t.as_str()).unwrap_or("Untitled").to_string();
-                        let url = r.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
-                        let content = r.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
 
-                        if is_commercial_or_spam(&title, &url) {
-                            continue;
-                        }
-
-                        let rtype = if url.contains("github.com") || url.contains("gitlab.com") || url.contains("bitbucket.org") {
-                            "repository"
-                        } else if url.contains("codecademy.com") || url.contains("coursera.org") || url.contains("udemy.com") || url.contains("leetcode.com") || url.contains("edx.org") {
-                            "course"
-                        } else if url.contains("youtube.com") || url.contains("youtu.be") || url.contains("vimeo.com") {
-                            "video"
-                        } else if url.contains("/docs/") || url.contains("/doc/") || url.contains("/api/") || url.contains("/reference/") || url.contains("/wiki/") || url.contains("/manual/") || url.contains("developer.mozilla.org") {
-                            "documentation"
-                        } else if url.contains("arxiv.org") || url.contains("researchgate.net") || url.contains("acm.org") || url.contains("ieee.org") || url.contains("semantic-scholar.org") {
-                            "paper"
-                        } else {
-                            "article"
-                        };
-
-                        resources.push(Resource {
-                            title,
-                            url,
-                            resource_type: rtype.to_string(),
-                            description: content.chars().take(200).collect(),
-                        });
-                    }
-                    return resources;
-                }
+    let (gw_res, wiki_res, gh_res, arxiv_res) = tokio::join!(
+        fetch_gateway_search_resources(client, &query),
+        fetch_wikipedia_resources(client, goal),
+        async {
+            if is_tech_or_research {
+                fetch_github_resources(client, goal).await
+            } else {
+                vec![]
             }
-            vec![]
+        },
+        async {
+            if matches!(domain, "ai-ml" | "research" | "systems" | "learning") {
+                fetch_arxiv_resources(client, goal).await
+            } else {
+                vec![]
+            }
         }
-        Err(_) => vec![],
+    );
+
+    let goal_tokens: Vec<String> = gl
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(|t| t.to_string())
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for res in gw_res
+        .into_iter()
+        .chain(wiki_res)
+        .chain(gh_res)
+        .chain(arxiv_res)
+    {
+        if res.url.is_empty() || is_commercial_or_spam(&res.title, &res.url) {
+            continue;
+        }
+        let norm = normalize_resource_url(&res.url);
+        if seen.insert(norm) {
+            merged.push(res);
+        }
     }
+
+    merged.sort_by(|a, b| {
+        let sa = score_free_resource(a, &goal_tokens);
+        let sb = score_free_resource(b, &goal_tokens);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    merged.truncate(24);
+    merged
 }
 
 // ─── Storage ────────────────────────────────────────────────────────
@@ -1862,7 +2469,8 @@ pub async fn handle_submit_answers(
 
     match stored {
         Some(stored) => {
-            let roadmap = generate_roadmap(&stored.goal, &payload.answers, &stored.resources);
+            let mut roadmap = generate_roadmap(&stored.goal, &payload.answers, &stored.resources);
+            enhance_roadmap_with_llm(&state.http_client, &stored.goal, &mut roadmap).await;
             let total = roadmap.phases.len();
 
             let updated = state.goals.set_roadmap(&owner, &goal_id, roadmap.clone()).await;
@@ -2018,7 +2626,8 @@ pub async fn handle_quick_roadmap(
         UserAnswer { question_id: 2, answer: serde_json::json!("5-10 hours — Part-time focus") },
     ];
 
-    let roadmap = generate_roadmap(&goal, &default_answers, &resources);
+    let mut roadmap = generate_roadmap(&goal, &default_answers, &resources);
+    enhance_roadmap_with_llm(&state.http_client, &goal, &mut roadmap).await;
     let total = roadmap.phases.len();
     let distributed_count: usize = roadmap.phases.iter().map(|p| p.resources.len()).sum();
 
@@ -2206,6 +2815,74 @@ mod roadmap_schema_tests {
         assert!(out2.is_char_boundary(out2.len() - 3));
     }
 
+    fn dummy_resources(n: usize) -> Vec<Resource> {
+        (0..n)
+            .map(|i| Resource {
+                title: format!("Resource {}", i),
+                url: format!("https://example.com/{}", i),
+                resource_type: "article".to_string(),
+                description: String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn middle_phases_are_distinct_without_answers() {
+        // Regression: every middle phase used to emit the identical
+        // "Progress on ..." template (same desc/objectives/deliverables).
+        let roadmap = generate_roadmap(
+            "learn spanish guitar for live performance",
+            &[],
+            &dummy_resources(12),
+        );
+        assert_eq!(roadmap.phases.len(), 4);
+        let p2 = &roadmap.phases[1];
+        let p3 = &roadmap.phases[2];
+        assert_ne!(p2.title, p3.title);
+        assert_ne!(p2.description, p3.description);
+        assert_ne!(p2.objectives, p3.objectives);
+        assert_ne!(p2.deliverables, p3.deliverables);
+        for o in &p2.objectives {
+            assert!(!p3.objectives.contains(o), "objective shared by both middle phases: {}", o);
+        }
+    }
+
+    #[test]
+    fn specifics_points_are_distributed_not_repeated() {
+        // Regression: the user's Q3 specifics used to be copied verbatim
+        // into every phase. Each point must now live in exactly one phase.
+        let answers = vec![
+            UserAnswer { question_id: 1, answer: serde_json::json!("3 months — Quarter project") },
+            UserAnswer { question_id: 3, answer: serde_json::json!("Alpha point. Beta point. Gamma point. Delta point.") },
+        ];
+        let roadmap = generate_roadmap("learn spanish guitar", &answers, &dummy_resources(12));
+        for point in ["Alpha point", "Beta point", "Gamma point", "Delta point"] {
+            let homes = roadmap
+                .phases
+                .iter()
+                .filter(|p| p.objectives.iter().any(|o| o.contains(point)))
+                .count();
+            assert_eq!(homes, 1, "point '{}' appears in {} phases", point, homes);
+        }
+    }
+
+    #[test]
+    fn six_phase_roadmap_adjacent_phases_differ() {
+        let answers = vec![UserAnswer {
+            question_id: 1,
+            answer: serde_json::json!("12 months — Year-long mastery"),
+        }];
+        let roadmap = generate_roadmap("launch a startup", &answers, &dummy_resources(18));
+        assert_eq!(roadmap.phases.len(), 6);
+        for w in roadmap.phases.windows(2) {
+            assert_ne!(
+                w[0].objectives, w[1].objectives,
+                "adjacent phases {} and {} have identical objectives",
+                w[0].id, w[1].id
+            );
+        }
+    }
+
     #[test]
     fn owner_ref_validation_accepts_v4_uuids_only() {
         let good = "7f1d4c2a-3b5e-4f80-9a12-0c3d4e5f6a7b";
@@ -2214,5 +2891,116 @@ mod roadmap_schema_tests {
         assert!(!valid_owner_ref("not-a-uuid"));
         assert!(!valid_owner_ref("7f1d4c2a-3b5e-3f80-9a12-0c3d4e5f6a7b")); // wrong version
         assert!(!valid_owner_ref("7f1d4c2a-3b5e-4f80-7a12-0c3d4e5f6a7b")); // wrong variant
+    }
+
+    #[test]
+    fn paid_and_paywalled_resources_are_filtered() {
+        assert!(is_commercial_or_spam("Learn Rust", "https://www.udemy.com/course/rust-bootcamp/"));
+        assert!(is_commercial_or_spam("ML Specialization", "https://www.coursera.org/specializations/ml"));
+        assert!(is_commercial_or_spam("Cloud Path", "https://www.pluralsight.com/paths/aws"));
+        assert!(is_commercial_or_spam("Rust Essential", "https://www.linkedin.com/learning/rust"));
+        assert!(is_commercial_or_spam("Enroll now with discount coupon", "https://example.org/rust"));
+
+        assert!(!is_commercial_or_spam("The Rust Programming Language", "https://doc.rust-lang.org/book/"));
+        assert!(!is_commercial_or_spam("Attention Is All You Need", "https://arxiv.org/abs/1706.03762"));
+        assert!(!is_commercial_or_spam("freeCodeCamp", "https://www.freecodecamp.org/learn/"));
+        assert!(!is_commercial_or_spam("rust-lang/rust", "https://github.com/rust-lang/rust"));
+    }
+
+    #[test]
+    fn fallback_resources_never_emit_google_links() {
+        let roadmap = generate_roadmap("learn distributed systems", &[], &[]);
+        for phase in &roadmap.phases {
+            assert!(!phase.resources.is_empty(), "phase {} has no fallback resources", phase.id);
+            for res in &phase.resources {
+                assert!(
+                    !res.url.contains("google.com"),
+                    "fallback resource must not use google.com: {}",
+                    res.url
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase_resource_matching_assigns_distinct_stage_appropriate_resources() {
+        let pool = vec![
+            Resource {
+                title: "Distributed Systems Overview".to_string(),
+                url: "https://en.wikipedia.org/wiki/Distributed_computing".to_string(),
+                resource_type: "encyclopedia".to_string(),
+                description: "Introduction and fundamentals of distributed systems.".to_string(),
+            },
+            Resource {
+                title: "MIT 6.824 Distributed Systems".to_string(),
+                url: "https://ocw.mit.edu/courses/distributed".to_string(),
+                resource_type: "open_course".to_string(),
+                description: "Beginner guide to Raft and consensus.".to_string(),
+            },
+            Resource {
+                title: "raft-rs/raft".to_string(),
+                url: "https://github.com/tikv/raft-rs".to_string(),
+                resource_type: "repository".to_string(),
+                description: "Open-source Rust Raft implementation.".to_string(),
+            },
+            Resource {
+                title: "In Search of an Understandable Consensus Algorithm".to_string(),
+                url: "https://arxiv.org/abs/1406.0001".to_string(),
+                resource_type: "paper".to_string(),
+                description: "Production architecture and benchmark case study.".to_string(),
+            },
+        ];
+        let roadmap = generate_roadmap("build a distributed consensus engine", &[], &pool);
+        let mut seen = std::collections::HashSet::new();
+        for phase in &roadmap.phases {
+            for res in &phase.resources {
+                if !res.url.starts_with('/') && !res.url.contains("/search") {
+                    assert!(seen.insert(res.url.clone()), "duplicate resource across phases: {}", res.url);
+                }
+            }
+        }
+        assert_eq!(roadmap.phases[0].resources[0].resource_type, "encyclopedia");
+    }
+
+    #[test]
+    fn adaptive_buffer_days_scale_with_weekly_hours() {
+        let casual = generate_roadmap(
+            "learn rust",
+            &[UserAnswer { question_id: 2, answer: serde_json::json!("1-5 hours — Casual, weekends only") }],
+            &[],
+        );
+        let fulltime = generate_roadmap(
+            "learn rust",
+            &[UserAnswer { question_id: 2, answer: serde_json::json!("20+ hours — Full-time dedication") }],
+            &[],
+        );
+        assert_eq!(casual.phases[0].buffer_days, 10);
+        assert_eq!(fulltime.phases[0].buffer_days, 4);
+        assert!(casual.total_buffer_days > fulltime.total_buffer_days);
+    }
+
+    #[test]
+    fn apply_llm_refinements_validates_and_preserves_invariants() {
+        let mut roadmap = generate_roadmap("learn rust", &[], &dummy_resources(12));
+        let original_resources = roadmap.phases[0].resources.clone();
+        let original_deadline = roadmap.phases[0].deadline.clone();
+
+        // Invalid count must be rejected without mutating roadmap
+        let bad_json = r#"[{"id": 1, "description": "Only one"}]"#;
+        assert!(!apply_llm_refinements(&mut roadmap, bad_json));
+        assert_ne!(roadmap.phases[0].description, "Only one");
+
+        // Valid JSON matching all phases updates text while preserving resources & deadlines
+        let good_json = serde_json::json!([
+            { "id": 1, "description": "Set up Rust toolchain and ownership basics.", "objectives": ["Install rustup", "Complete Rust Book ch 1-4"], "deliverables": ["CLI hello world"] },
+            { "id": 2, "description": "Practice traits, generics, and error handling.", "objectives": ["Build a parser"], "deliverables": ["Tested library crate"] },
+            { "id": 3, "description": "Async Tokio and HTTP services.", "objectives": ["Build an Axum service"], "deliverables": ["Running API"] },
+            { "id": 4, "description": "Benchmark, document, and publish crate.", "objectives": ["Add integration tests"], "deliverables": ["Published open-source repo"] }
+        ]).to_string();
+        assert!(apply_llm_refinements(&mut roadmap, &good_json));
+        assert_eq!(roadmap.phases[0].description, "Set up Rust toolchain and ownership basics.");
+        assert_eq!(roadmap.phases[0].resources.len(), original_resources.len());
+        assert_eq!(roadmap.phases[0].resources[0].url, original_resources[0].url);
+        assert_eq!(roadmap.phases[0].deadline, original_deadline);
     }
 }
