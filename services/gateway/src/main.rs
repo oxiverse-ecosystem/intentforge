@@ -620,6 +620,8 @@ struct SearxResult {
     price: Option<String>,
     #[serde(default)]
     currency: Option<String>,
+    #[serde(default)]
+    pdf_url: Option<String>,
 }
 
 impl SearxResult {
@@ -5323,7 +5325,7 @@ async fn enrich_with_commerce_par<F, Fut>(
 /// Max concurrent page fetches during parallel enrichment. Tuned so that
 /// 8 parallel page-fetches complete well within the 22s wall cap and 30s
 /// TimeoutLayer budget. Bounded to avoid overwhelming upstream servers.
-const MAX_PARALLEL_FETCH: usize = 4;
+const MAX_PARALLEL_FETCH: usize = 8;
 
 /// Wall-time cap for main-path parallel enrichment (ROADMAP item 7, refinement).
 /// This is now only the CEILING for `commerce_wall_for_elapsed`, never the value
@@ -5350,7 +5352,7 @@ const MAINPATH_ENRICHMENT_WALL_SECS: u64 = 15;
 /// show), and /search has paid 2-3s for it. 1500ms is enough for pages that
 /// answer quickly (the 4-way parallel fetch completes two waves) while keeping
 /// the request inside the 3-4s end-to-end target.
-const MAINPATH_ENRICH_CAP_MS: u64 = 1000;
+const MAINPATH_ENRICH_CAP_MS: u64 = 2500;
 
 /// The global request budget enforced by the `TimeoutLayer` wrapped around the
 /// router (see the `.layer(TimeoutLayer::new(...))` call). Kept as a named
@@ -6480,20 +6482,27 @@ fn filetype_evidence(file_types: &[String], url: &str, _title: &str, _content: &
     };
     let ext = std::path::Path::new(parsed.path())
         .extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).unwrap_or_default();
-    if !ext.is_empty() {
+    let is_numeric_id_ext = !ext.is_empty()
+        && (ext.chars().all(|c| c.is_ascii_digit())
+            || ext.split('v').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())));
+    if !ext.is_empty() && !is_numeric_id_ext {
         return if file_types.iter().any(|ft| ft.to_lowercase() == ext) {
             FiletypeEvidence::Match
         } else {
             FiletypeEvidence::Mismatch
         };
     }
-    // Signed CDN / viewer links often carry the real filename in a parameter.
+    // Signed CDN / viewer links often carry the real filename in a parameter,
+    // and repositories like arXiv serve PDFs at `/pdf/<id>` without a `.pdf` suffix.
     let u = url.to_lowercase();
+    let path_low = parsed.path().to_lowercase();
     let hit = file_types.iter().any(|ft| {
         let f = ft.to_lowercase();
         ["file=", "filename=", "download=", "doc=", "path=", "url=", "response-content-disposition="]
             .iter().any(|key| u.contains(&format!("{}{}", key, f)))
             || u.contains(&format!(".{}", f))
+            || path_low.contains(&format!("/{}/", f))
+            || path_low.ends_with(&format!("/{}", f))
     });
     if hit { FiletypeEvidence::Match } else { FiletypeEvidence::Unknown }
 }
@@ -6763,6 +6772,7 @@ fn should_filter_by_constraints(
             published_date: published_date.map(|s| s.to_string()),
             price: None,
             currency: None,
+            pdf_url: None,
         };
         if let Some(p_info) = dummy.get_price() {
             let p_usd = price_to_usd(p_info.amount, &p_info.currency) as f32;
@@ -7330,16 +7340,16 @@ async fn compute_web_semantic(
     let mut url_order: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // 1. Add local results (up to 15)
-    for r in local_results.iter().take(15) {
+    // 1. Add local results (up to 4)
+    for r in local_results.iter().take(4) {
         if !seen.insert(r.url.clone()) { continue; }
         let text = format!("{} {}", r.title, r.content);
         if text.trim().len() < 10 { continue; }
         url_order.push(r.url.clone());
         texts.push(text);
     }
-    // 2. Add web results (up to 25)
-    for r in web_results.iter().take(25) {
+    // 2. Add web results (up to 6)
+    for r in web_results.iter().take(6) {
         if !seen.insert(r.url.clone()) { continue; }
         let text = format!("{} {}", r.title, r.content);
         if text.trim().len() < 10 { continue; }
@@ -7353,7 +7363,7 @@ async fn compute_web_semantic(
     let req = client
         .post(&format!("{}/embed_batch", intent_engine_url()))
         .json(&body)
-        .timeout(std::time::Duration::from_millis(2000));
+        .timeout(std::time::Duration::from_millis(650));
     let embeddings: Option<Vec<Vec<f32>>> = match req.send().await {
         Ok(resp) => resp.json::<serde_json::Value>().await.ok()
             .and_then(|j| j.get("embeddings").cloned())
@@ -13364,6 +13374,11 @@ fn merge_local_and_web(
         let rare_anchor_terms: Vec<String> = strong_topics.iter()
             .filter(|t| {
                 let tl = t.to_lowercase();
+                // Skip search operators (site:, filetype:, intitle:, etc.) so they
+                // are never treated as literal text rare anchors.
+                if tl.contains(':') {
+                    return false;
+                }
                 // Absent from the common-word dictionary => rare/technical/proper
                 // noun. (Word forms are stored lowercase; trim a trailing 's' is
                 // NOT done here — "hospitals" present does not make "hospital"
@@ -13495,11 +13510,14 @@ fn merge_local_and_web(
                         // GRADED WEAK-MATCH CAP: instead of a flat cap that makes all
                         // off-topic results tie at the same score (causing insertion-order
                         // ranking among junk), preserve relative ordering by scaling
-                        // proportionally to the pre-cap score. This keeps off-topic
-                        // results below the on-topic floor while still differentiating
-                        // among them — the "least irrelevant" junk ranks above the
-                        // "most irrelevant" junk rather than relying on stable-sort order.
-                        let graded_cap = weak_cap * (r.score / max_pre_cap_score).max(0.3);
+                        // proportionally to the pre-cap score. A 0-topic match is capped
+                        // strictly below any 1-topic match so unrelated pages never win.
+                        let base_cap = weak_cap * (r.score / max_pre_cap_score).max(0.3);
+                        let graded_cap = if matched_strong == 0 {
+                            (base_cap * 0.25).min(0.015)
+                        } else {
+                            base_cap
+                        };
                         tracing::info!(
                             "POST-CAL WEAK-MATCH CAP -> {:.4}: '{}' (matched {} of {} topics, pre_cap={:.4})",
                             graded_cap, r.url.chars().take(60).collect::<String>(), matched_strong, strong_topics.len(), r.score
@@ -13584,6 +13602,40 @@ fn merge_local_and_web(
                         );
                         r.post_cal_cap = Some(d3_cap);
                         r.score = d3_cap;
+                    }
+                }
+            }
+
+            // (d) Numeric model-version mismatch cap (e.g. "iphone 16" query vs "iPhone 15" title).
+            // When the query pairs a non-numeric term with a short model integer (1..=999),
+            // demote results whose title names a different model integer next to that term
+            // without mentioning the requested model integer.
+            {
+                let q_nums: Vec<&str> = query.split_whitespace()
+                    .filter(|t| !t.is_empty() && t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit()))
+                    .collect();
+                let q_alpha: Vec<String> = query.split_whitespace()
+                    .filter(|t| t.len() >= 3 && t.chars().all(|c| c.is_ascii_alphabetic()))
+                    .map(|t| t.to_lowercase())
+                    .collect();
+                if !q_nums.is_empty() && !q_alpha.is_empty() {
+                    let has_requested_num = q_nums.iter().any(|n| {
+                        rl.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n)
+                            || cl.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n)
+                    });
+                    if !has_requested_num {
+                        let has_brand_in_title = q_alpha.iter().any(|a| rl.contains(a.as_str()));
+                        let has_conflicting_num_in_title = rl.split(|c: char| !c.is_alphanumeric())
+                            .any(|w| !w.is_empty() && w.len() <= 3 && w.chars().all(|c| c.is_ascii_digit()) && !q_nums.contains(&w));
+                        if has_brand_in_title && has_conflicting_num_in_title && r.score > weak_cap {
+                            let model_cap = weak_cap * 0.8;
+                            tracing::info!(
+                                "POST-CAL MODEL-MISMATCH CAP -> {:.4}: '{}' (missing {:?} in title/snippet)",
+                                model_cap, r.url.chars().take(60).collect::<String>(), q_nums
+                            );
+                            r.post_cal_cap = Some(model_cap);
+                            r.score = model_cap;
+                        }
                     }
                 }
             }
@@ -15536,11 +15588,29 @@ fn is_pronounceable(w: &str) -> bool {
     if max_repeat > 3 {
         return false;
     }
+    let mut max_cons = 0usize;
+    let mut cur_cons = 0usize;
+    for &c in &chars {
+        if c.is_ascii_alphabetic() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
+            cur_cons += 1;
+            max_cons = max_cons.max(cur_cons);
+        } else {
+            cur_cons = 0;
+        }
+    }
+    if max_cons >= 5 {
+        return false;
+    }
     true
 }
 
 
 fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f32) {
+    // Non-Latin script queries (e.g. Telugu, Hindi, CJK, Arabic) must never be
+    // judged against the English spell dictionary or flagged as English gibberish.
+    if q.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        return ("".to_string(), 1.0);
+    }
     let words: Vec<&str> = q.split_whitespace().filter(|w| w.chars().any(|c| c.is_alphabetic())).collect();
     if words.is_empty() {
         return ("low".to_string(), 0.0);
@@ -16504,6 +16574,28 @@ async fn handle_search(
         }
     }
 
+    // Direct academic engine routing for site:arxiv.org queries: SearXNG's
+    // built-in `arxiv` engine (categories: [science]) answers in <1s over VPN
+    // with direct `pdf_url` links, avoiding Bing ignoring `site:` and Tor2 latency.
+    if constraints.sites.iter().any(|s| s.eq_ignore_ascii_case("arxiv.org") || s.to_lowercase().ends_with(".arxiv.org")) {
+        let arxiv_topic: String = q.split_whitespace()
+            .filter(|w| {
+                let wl = w.to_lowercase();
+                !wl.starts_with("site:") && !wl.starts_with("filetype:")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !arxiv_topic.is_empty() {
+            let arxiv_url = format!(
+                "{}/search?q={}&engines=arxiv&format=json",
+                searxng_url(),
+                urlencoding::encode(&arxiv_topic)
+            );
+            searx_urls.push(arxiv_url);
+            searx_instance_keys.push("searxng0".to_string());
+        }
+    }
+
     let invidious_url = format!("{}/api/v1/search?q={}", invidious_url(), q_encoded);
 
     let indexer_q = if let Some(ref stripped) = stripped_override {
@@ -16567,6 +16659,7 @@ async fn handle_search(
     // independent, a short backoff + one re-fire almost always recovers. The
     // fan-out futures are built by `build_searx_futs` so they can be re-issued on
     // the retry without duplicating the ~120-line fetch block.
+    let wants_pdf_for_searx = constraints.file_types.iter().any(|ft| ft.eq_ignore_ascii_case("pdf"));
     let build_searx_futs = |searx_urls: &[String], force: bool| -> Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<SearxResponse, reqwest::Error>> + Send>>> {
         searx_urls.iter().enumerate().map(|(i, url)| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SearxResponse, reqwest::Error>> + Send>> {
         let url = url.clone();
@@ -16610,7 +16703,7 @@ async fn handle_search(
             // when that engine fails on a cold circuit, tor2 still returns its
             // healthy bing/wikipedia results inside this budget rather than the
             // gateway discarding the whole tor2 response.
-            let branch_timeout_ms: u64 = if is_tor_url { 6000 } else { 4200 };
+            let branch_timeout_ms: u64 = if is_tor_url { if url.contains("site%3A") || url.contains("site:") { 6000 } else { 4500 } } else { 2600 };
             let task = tokio::spawn(async move {
                 let resp = match tokio::time::timeout(
                     std::time::Duration::from_millis(branch_timeout_ms),
@@ -16674,7 +16767,16 @@ async fn handle_search(
                 };
                 let sanitized = sanitize_json_text(&raw);
                 match serde_json::from_str::<SearxResponse>(&sanitized) {
-                    Ok(data) => {
+                    Ok(mut data) => {
+                        if wants_pdf_for_searx {
+                            for r in data.results.iter_mut() {
+                                if let Some(ref p) = r.pdf_url {
+                                    if !p.is_empty() {
+                                        r.url = p.clone();
+                                    }
+                                }
+                            }
+                        }
                         // SearXNG-internal failures arrive as HTTP 200 with an
                         // `unresponsive_engines` entry, so the 429-only trigger at
                         // the top of this task misses them. BUT rotating IPs on
@@ -16905,6 +17007,7 @@ async fn handle_search(
     // Captured by value before `searx_fut_with_timeout` moves `searx_urls` into its
     // async block. Used at the fan-out JOIN to pick a Tor-aware deadline.
     let tor2_in_fanout = searx_urls.iter().any(|u| u.contains("tor2") || u.contains("8081"));
+    let site_targets: Vec<String> = constraints.sites.iter().map(|s| s.to_lowercase()).collect();
     let searx_fut_with_timeout = async move {
         use futures::future::FutureExt;
 
@@ -16976,7 +17079,7 @@ async fn handle_search(
                 6000
             }
         };
-        let min_early_return: usize = 15;
+        let min_early_return: usize = 10;
 
         let mut out_results: Vec<(usize, Result<SearxResponse, reqwest::Error>)> = Vec::new();
         let mut attempt = 0usize;
@@ -17004,6 +17107,7 @@ async fn handle_search(
             let mut futs = futs;
 
             let budget = attempt_budget_ms(attempt);
+            let site_targets_attempt = site_targets.clone();
             let _ = tokio::time::timeout(std::time::Duration::from_millis(budget), async move {
                 while !futs.is_empty() {
                     let ((orig_idx, result), _idx, remaining) = futures::future::select_all(futs).await;
@@ -17012,30 +17116,23 @@ async fn handle_search(
                     match result {
                         Ok(data) => {
                             let count = data.results.len();
+                            let site_early_ok = has_site && data.results.iter().filter(|r| {
+                                reqwest::Url::parse(&r.url).ok()
+                                    .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+                                    .map(|host| site_targets_attempt.iter().any(|sl| {
+                                        host == *sl || host.ends_with(&format!(".{}", sl))
+                                    }))
+                                    .unwrap_or(false)
+                            }).count() >= 5;
                             results_inner.lock().unwrap().push((orig_idx, Ok(data.clone())));
                             if count > 0 {
                                 partial_collector_sub.lock().unwrap().push((orig_idx, Ok(data)));
                             }
                             let is_primary = urls_cloned[orig_idx].starts_with(&searxng_url());
-                            // FIX: do NOT early-return on the primary instance returning a
-                            // small/medium set. SearXNG1 (127.0.0.1:8080) sits behind a flaky
-                            // VPN and its Bing/Brave engines frequently return OFF-TOPIC junk
-                            // (e.g. "population of France" -> New Balance shoe pages). The
-                            // secondary instance (Tor2 / SearXNG2) is far more reliable and
-                            // routinely returns the correct results. The old `is_primary &&
-                            // count >= 5` rule discarded Tor2's good results the moment the
-                            // primary coughed up 5 junk hits, and the downstream "garbage
-                            // cluster" fallback then trusted raw RRF ranking -- surfacing junk
-                            // at the top.
-                            //
-                            // We now only short-circuit when a result set is genuinely LARGE
-                            // (>= min_early_return=15), which still bounds latency while
-                            // guaranteeing Tor2's reliable results always join the merge.
-                            // Tor2 responds in ~2.5s, comfortably inside the 3.3s budget.
-                            if count >= min_early_return {
+                            if (!has_site && count >= min_early_return) || site_early_ok {
                                 tracing::info!(
-                                    "SearXNG early return: {} results (is_primary={}), skipping {} remaining instance(s)",
-                                    count, is_primary, futs.len()
+                                    "SearXNG early return: {} results (is_primary={}, site_early_ok={}), skipping {} remaining instance(s)",
+                                    count, is_primary, site_early_ok, futs.len()
                                 );
                                 break;
                             }
@@ -17138,10 +17235,12 @@ async fn handle_search(
             // 6s attempt-1 = 12s. The old 6s join would cut the attempt off the
             // instant the wait engaged, making the wait self-defeating. 12s still
             // leaves 18s of the 30s TimeoutLayer for the retry and the tail.
-            let join_deadline = if tor2_in_fanout {
-                Duration::from_secs(12)
+            let join_deadline = if has_site && tor2_in_fanout {
+                Duration::from_millis(6500)
+            } else if tor2_in_fanout {
+                Duration::from_millis(3800)
             } else {
-                Duration::from_secs(5)
+                Duration::from_millis(3200)
             };
             match tokio::time::timeout(join_deadline, searx_fut_with_timeout).await {
                 Ok(res) => {
@@ -17763,7 +17862,7 @@ async fn handle_search(
     // fire ALL variations on ALL instances in parallel and race them with select_all.
     // This turns sequential (3 × 3s = 9s worst) into parallel (2s flat).
     let total_results = web_results.len();
-    let expected_min = if only_negative { 5 } else if expanded_queries.len() > 1 { 15 } else { 10 };
+    let expected_min = if only_negative { 5 } else { 8 };
     let needs_more_results = total_results < expected_min || (only_negative && searx_base_urls.len() > 1);
 
     // DEFECT C fix (real root cause): for contrastive negative queries
@@ -18115,6 +18214,7 @@ async fn handle_search(
                             published_date: None,
                             price: None,
                             currency: None,
+                            pdf_url: None,
                         });
                     }
                 }
@@ -18151,6 +18251,7 @@ async fn handle_search(
                         published_date: r.published_date.clone(),
                         price: None,
                         currency: None,
+                        pdf_url: None,
                     });
                 }
             }
@@ -18185,6 +18286,7 @@ async fn handle_search(
                         published_date: None,
                         price: None,
                         currency: None,
+                        pdf_url: None,
                     });
                 }
             }
@@ -19367,7 +19469,11 @@ async fn handle_search(
 // to the query embedding, so word-sense collisions (square-a-circle, promise,
 // crash) resolve correctly. Fail-closed: returns empty on any error and the
 // ranking falls back to the existing substring scorer (no behaviour change).
-let web_semantic = compute_web_semantic(&vector, &local_results, &web_results, &client).await;
+let web_semantic = if !constraints_clone.sites.is_empty() || !constraints_clone.file_types.is_empty() {
+    std::collections::HashMap::new()
+} else {
+    compute_web_semantic(&vector, &local_results, &web_results, &client).await
+};
 
 let mut results = match tokio::task::spawn_blocking(move || {
     merge_local_and_web(
@@ -19733,8 +19839,22 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.url.cmp(&b.url)));
             let before_fill = results.len();
+            let has_strict_site_or_ft = !intent.structured_constraints.sites.is_empty()
+                || !intent.structured_constraints.file_types.is_empty();
             for r in constraint_dropped.iter().chain(gate_dropped.iter()) {
                 if results.len() >= page_target { break; }
+                // Never restore candidates that violate explicit site:/filetype: constraints.
+                if has_strict_site_or_ft
+                    && should_filter_by_constraints(
+                        &r.title,
+                        &r.content,
+                        &r.url,
+                        r.published_date.as_deref(),
+                        &intent.structured_constraints,
+                    )
+                {
+                    continue;
+                }
                 let key = r.url.to_lowercase();
                 if !seen.insert(key) { continue; }
                 if clean::is_junk_content_for_url(&r.content, &r.url) { continue; }
@@ -19743,7 +19863,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     url: r.url.clone(),
                     title: r.title.clone(),
                     content: r.content.clone(),
-                    score: r.score * 0.5,
+                    score: 0.02,
                     authority: domain_authority_score(&r.url),
                     sources: vec![source],
                     is_local: false,
@@ -19751,7 +19871,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     price: r.price.clone(),
                     currency: r.currency.clone(),
                     quality: 1.0,
-                    post_cal_cap: None,
+                    post_cal_cap: Some(0.02),
                     engine_trust_mult: 1.0,
                     commerce: None,
                     commerce_provenance: None,

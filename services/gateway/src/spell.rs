@@ -413,12 +413,23 @@ impl SymSpellIndex {
         if absent && best_dist >= 1 && best_dist <= 2 {
             if best_dist >= 2 {
                 // Allow the doubled-letter typo exception (embaras->embarrass etc.)
-                // via collapse_doubles equivalence — but only when the input is itself a
-                // known-misspelling seed (otherwise the absent-word guard above already
-                // returned None before reaching here).
+                // AND single adjacent transpositions (pyhton->python, javascirpt->javascript).
                 let collapsed_input = Self::collapse_doubles(word_lower);
                 let collapsed_best = Self::collapse_doubles(&best);
-                if collapsed_input != collapsed_best {
+                let is_transposition = word_lower.len() >= 4
+                    && word_lower.len() == best.len()
+                    && word_lower.is_ascii()
+                    && best.is_ascii()
+                    && {
+                        let a = word_lower.as_bytes();
+                        let b = best.as_bytes();
+                        let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+                        diffs.len() == 2
+                            && diffs[1] == diffs[0] + 1
+                            && a[diffs[0]] == b[diffs[1]]
+                            && a[diffs[1]] == b[diffs[0]]
+                    };
+                if collapsed_input != collapsed_best && !is_transposition {
                     return None;
                 }
             } else {
