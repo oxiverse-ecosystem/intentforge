@@ -1,0 +1,18 @@
+name: mirror-to-gitlab
+
+on:
+  push:
+  delete:
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-gitlab
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    uses: oxiverse-ecosystem/mirror-workflows/.github/workflows/mirror-to-gitlab.yml@main
+    secrets: inherit
+    with:
+      repo_slug: ${{ github.repository }}
+      repo_name: ${{ github.event.repository.name }}
