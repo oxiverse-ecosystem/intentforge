@@ -23629,6 +23629,7 @@ mod hardcoding_ruling_tests {
             published_date: None,
             price: None,
             currency: None,
+            pdf_url: None,
         }
     }
 
@@ -23796,6 +23797,7 @@ mod hardcoding_ruling_tests {
             published_date: None,
             price: None,
             currency: None,
+            pdf_url: None,
         };
         let article_result = web_res(
             "https://example.com/watch-battery-guide",
