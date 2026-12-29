@@ -1307,10 +1307,10 @@ fn format_ymd(ymd: (i32, i32, i32)) -> String {
 }
 
 /// Resolve the best comparable date for a result, looking at (in priority order):
-/// the upstream published_date, a 4-digit year embedded in the URL, and finally
-/// any human-readable date found in the title/content text. This makes
-/// after:/before:/recency constraints actually drop old web results whose
-/// snippets carry a date.
+/// the upstream published_date, an exact calendar date in the title/content
+/// text (so a snippet date like "19 Dec 2026" is not shadowed by a `/2026/`
+/// path segment), a 4-digit year embedded in the URL, and finally a month/year
+/// or bare year in the text.
 fn resolve_item_date(
     published_date: Option<&str>,
     url: &str,
@@ -1322,10 +1322,13 @@ fn resolve_item_date(
             return Some(d);
         }
     }
+    let text = format!("{} {}", title, content);
+    if let Some(d) = extract_precise_date_from_text(&text) {
+        return Some(d);
+    }
     if let Some(y) = extract_year_from_url(url) {
         return Some((y, 1, 1));
     }
-    let text = format!("{} {}", title, content);
     extract_date_from_text(&text)
 }
 
@@ -1341,8 +1344,10 @@ fn month_num(s: &str) -> Option<i32> {
     months.iter().find(|(n, _)| s.starts_with(n)).map(|(_, m)| *m)
 }
 
-/// Extract a calendar date from free text (title/content snippet).
-fn extract_date_from_text(text: &str) -> Option<(i32, i32, i32)> {
+/// Extract an exact calendar date (with explicit year, month, and day) from
+/// free text, without falling back to `Month YYYY` (`-01`) or bare-year (`-01-01`)
+/// placeholders.
+fn extract_precise_date_from_text(text: &str) -> Option<(i32, i32, i32)> {
     // Numeric YYYY-MM-DD / YYYY/MM/DD first (precise).
     if let Some(d) = parse_numeric_date(text) {
         return Some(d);
@@ -1380,6 +1385,17 @@ fn extract_date_from_text(text: &str) -> Option<(i32, i32, i32)> {
             return Some((y, m, d));
         }
     }
+
+    None
+}
+
+/// Extract a calendar date from free text (title/content snippet).
+fn extract_date_from_text(text: &str) -> Option<(i32, i32, i32)> {
+    if let Some(d) = extract_precise_date_from_text(text) {
+        return Some(d);
+    }
+    let t = text.to_lowercase();
+    let month_alt = r"(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)";
 
     // "Month YYYY"  → groups: 1=month 2=year
     static RE3: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -12430,8 +12446,11 @@ fn merge_local_and_web(
         let q_wants_academic = q_lower_check.contains("paper") || q_lower_check.contains("arxiv")
             || q_lower_check.contains("study") || q_lower_check.contains("journal")
             || q_lower_check.contains("research");
+        // Do not demote an academic paper when the user is searching for its title.
+        let title_matches_query_phrase = q_lower_check.split_whitespace().count() >= 3
+            && r.title.to_lowercase().contains(&q_lower_check);
 
-        if is_academic && !q_wants_academic {
+        if is_academic && !q_wants_academic && !title_matches_query_phrase {
             if is_nav_or_download {
                 // Navigational/download/commercial: academic papers are 100% noise.
                 relevance = 0.001;
@@ -13985,9 +14004,9 @@ fn cache_key_geo_country(headers: &HeaderMap, state: &Arc<AppState>) -> Option<S
 
 /// Extract the client IP from the proxy headers, purely.
 ///
-/// `x-forwarded-for` wins (first hop), then `x-real-ip`. Split out from
-/// `cache_key_geo_country` so the header precedence is unit-testable without
-/// constructing an `AppState`.
+/// `x-forwarded-for` wins (first hop), then `cf-connecting-ip`,
+/// `true-client-ip`, and `x-real-ip`. Split out from `cache_key_geo_country`
+/// so the header precedence is unit-testable without constructing an `AppState`.
 fn client_ip_from_headers(headers: &HeaderMap) -> Option<IpAddr> {
     headers
         .get("x-forwarded-for")
@@ -13995,9 +14014,19 @@ fn client_ip_from_headers(headers: &HeaderMap) -> Option<IpAddr> {
         .and_then(|v| v.split(',').next().map(|s| s.trim()))
         .and_then(|ip| ip.parse().ok())
         .or_else(|| {
+            headers.get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|ip| ip.trim().parse().ok())
+        })
+        .or_else(|| {
+            headers.get("true-client-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|ip| ip.trim().parse().ok())
+        })
+        .or_else(|| {
             headers.get("x-real-ip")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|ip| ip.parse().ok())
+                .and_then(|ip| ip.trim().parse().ok())
         })
 }
 
@@ -16096,16 +16125,7 @@ async fn handle_search(
     // Only the country code participates in the key: city/postal vary far more
     // than the upstream geo parameters do, so including them would fragment the
     // cache without changing results.
-    let client_ip: Option<IpAddr> = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next().map(|s| s.trim()))
-        .and_then(|ip| ip.parse().ok())
-        .or_else(|| {
-            headers.get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|ip| ip.parse().ok())
-        });
+    let client_ip: Option<IpAddr> = client_ip_from_headers(&headers);
     // Look up geolocation immediately — used for the cache key, SearXNG URL
     // construction, ranking geo-boost, and local query expansion.
     let geo_location: Option<geoloc::GeoLocation> = client_ip.and_then(|ip| {
@@ -19906,7 +19926,10 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 r.score = cap;
             }
         }
-        r.title = sanitize_text_content(&r.title);
+        r.title = sanitize_text_content(&r.title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         r.content = clean::clean_result_content(&sanitize_text_content(&r.content), &r.title);
     }
 
@@ -20030,14 +20053,13 @@ let mut results = match tokio::task::spawn_blocking(move || {
     }
     let mut paginated_results = results.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
 
-    // Backfill `published_date` from the same resolver the date filter uses
-    // (upstream value, then a year in the URL, then a date in the title/content
-    // snippet). Upstream engines attach a date to only a minority of results, so
-    // without this the field is almost always absent and clients cannot do their
-    // own date filtering. Runs AFTER filtering, so filter behaviour is unchanged.
+    // Backfill `published_date` only from an exact calendar date found in the
+    // snippet/title (not from bare-year URL/text guesses like `YYYY-01-01`).
+    // Runs AFTER filtering, so filter behaviour is unchanged.
     for r in paginated_results.iter_mut() {
         if r.published_date.is_none() {
-            if let Some((y, m, d)) = resolve_item_date(r.published_date.as_deref(), &r.url, &r.title, &r.content) {
+            let text = format!("{} {}", r.title, r.content);
+            if let Some((y, m, d)) = extract_precise_date_from_text(&text) {
                 r.published_date = Some(format!("{:04}-{:02}-{:02}", y, m, d));
             }
         }
@@ -22527,6 +22549,21 @@ mod constraint_fix_tests {
         assert_eq!(extract_date_from_text("See the 2023-12-01 release notes"), Some((2023, 12, 1)));
         assert_eq!(extract_date_from_text("Archived in October 2019"), Some((2019, 10, 1)));
         assert_eq!(extract_date_from_text("Back to 1999"), Some((1999, 1, 1)));
+    }
+
+    #[test]
+    fn resolve_item_date_prefers_exact_snippet_date_over_url_year() {
+        let d = resolve_item_date(
+            None,
+            "https://www.forbes.com/sites/example/2026/article/",
+            "Forbes Story",
+            "Published 19 Dec 2026 by Forbes",
+        );
+        assert_eq!(d, Some((2026, 12, 19)));
+        assert_eq!(
+            extract_precise_date_from_text("Best Budget Laptop for 2026"),
+            None
+        );
     }
 
     #[test]
