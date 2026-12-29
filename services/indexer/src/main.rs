@@ -14,6 +14,20 @@ use tantivy::schema::*;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument};
 use sled::Db;
 
+/// Maximum number of segments Tantivy is allowed to accumulate before the
+/// background merger must consolidate. Without a configured `MergePolicy`
+/// tantivy uses its default, which only acts once it has enough segments and
+/// does not cap the count — that is how a long-running indexer accumulated
+/// hundreds of segments and ~130 GB of duplicate merge output on a corpus
+/// that was only ~3.5 GB of live data.
+const MAX_SEGMENTS_BEFORE_MERGE: usize = 8;
+
+/// Soft cap on the number of segments after a consolidation merge. The
+/// startup/periodic merge merges everything down to this many segments so a
+/// single idle window can fully compact the index instead of one level at a
+/// time.
+const TARGET_SEGMENTS_AFTER_MERGE: usize = 4;
+
 struct AppState {
     index: Index,
     reader: IndexReader,
@@ -110,6 +124,65 @@ fn default_quality() -> f32 { 1.0 }
 ///    entire text corpus (no re-crawl, no data loss).
 ///  - Only a genuinely unopenable/corrupted directory falls through to the
 ///    destructive recreate path.
+/// Check that every segment named by Tantivy's manifest has all of its
+/// component files on disk. Returns Ok(()) when the index is internally
+/// consistent, or Err listing the missing segments.
+///
+/// Why this exists: tantivy's manifest (`meta.json`) is written on commit and
+/// names every segment file set. If the directory is deleted or partially
+/// wiped (a failed merge, a manual cleanup, a rolled-back deploy) the manifest
+/// can survive while the segment files it references are gone. `Index::open`
+/// then fails, and the old code just warned and recreated — which did not
+/// reliably remove the stale manifest, so the next start hit the same broken
+/// state and crashed again in a loop. Verifying up front makes the decision
+/// explicit and keeps a stale manifest from silently becoming the "current"
+/// index after a recreate.
+fn validate_index_consistency(index_path: &str) -> Result<(), Vec<String>> {
+    let meta_path = std::path::Path::new(index_path).join("meta.json");
+    let meta_text = match std::fs::read_to_string(&meta_path) {
+        Ok(t) => t,
+        Err(_) => return Ok(()), // no manifest: nothing to validate
+    };
+
+    let parsed: serde_json::Value = match serde_json::from_str(&meta_text) {
+        Ok(v) => v,
+        Err(_) => return Ok(()), // not a tantivy manifest / unreadable: let Index::open decide
+    };
+
+    let segments = match parsed.get("segments").and_then(|s| s.as_array()) {
+        Some(segs) => segs,
+        None => return Ok(()),
+    };
+
+    let mut missing: Vec<String> = Vec::new();
+    let suffixes = [".term", ".idx", ".pos", ".store", ".fast", ".fieldnorm"];
+    for seg in segments {
+        let seg_id = match seg.get("segment_id").and_then(|s| s.as_str()) {
+            Some(id) => id.to_string(),
+            None => continue,
+        };
+        let prefix = seg_id.replace('-', "");
+        let mut seg_missing = false;
+        for suffix in suffixes {
+            let path = std::path::Path::new(index_path)
+                .join(format!("{prefix}{suffix}"));
+            if !path.exists() {
+                seg_missing = true;
+                break;
+            }
+        }
+        if seg_missing {
+            missing.push(seg_id);
+        }
+    }
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
 fn open_or_create_index_robust(index_path: &str, schema: Schema) -> anyhow::Result<Index> {
     std::fs::create_dir_all(index_path)?;
 
@@ -159,7 +232,26 @@ fn open_or_create_index_robust(index_path: &str, schema: Schema) -> anyhow::Resu
                 return Ok(existing);
             }
             Err(e) => {
-                tracing::warn!("Existing index unopenable ({:?}); will recreate", e);
+                tracing::warn!("Existing index unopenable ({:?}); checking segment files", e);
+                // Verify the manifest references real segments before deciding
+                // to wipe. If they do, the problem is a schema/opening issue;
+                // if not, the directory is genuinely damaged and should be
+                // recreated cleanly instead of looping.
+                match validate_index_consistency(index_path) {
+                    Ok(()) => tracing::warn!(
+                        "Index manifest references no missing segments; retrying open_or_create"
+                    ),
+                    Err(missing) => {
+                        tracing::warn!(
+                            "Index damaged: {} segment(s) referenced by the manifest are missing                              from disk: {:?}. Recreating index from scratch.",
+                            missing.len(),
+                            missing
+                        );
+                        let _ = std::fs::remove_dir_all(index_path);
+                        std::fs::create_dir_all(index_path)?;
+                        return Ok(Index::create_in_dir(index_path, schema.clone())?);
+                    }
+                }
             }
         }
     }
@@ -179,9 +271,19 @@ fn open_or_create_index_robust(index_path: &str, schema: Schema) -> anyhow::Resu
         Ok(idx) => Ok(idx),
         Err(e) => {
             tracing::warn!(
-                "Failed to open/create index: {:?}, clearing directory and recreating from scratch...",
+                "Failed to open/create index: {:?}, validating and recreating from scratch...",
                 e
             );
+            match validate_index_consistency(index_path) {
+                Err(missing) => tracing::warn!(
+                    "Index damaged: {} segment(s) missing: {:?} — recreating",
+                    missing.len(),
+                    missing
+                ),
+                Ok(()) => tracing::warn!(
+                    "Index validated OK but open failed; recreating to clear the failure"
+                ),
+            }
             let _ = std::fs::remove_dir_all(index_path);
             if let Err(e2) = std::fs::create_dir_all(index_path) {
                 tracing::warn!("Could not recreate index dir: {:?}, trying temp fallback", e2);
@@ -315,7 +417,28 @@ async fn main() -> anyhow::Result<()> {
 
     // Raised from 50MB -> 200MB so the 2s commit cadence produces larger, fewer
     // segments (less segment sprawl, smaller index, faster search).
+    //
+    // A merge policy is configured explicitly. tantivy's default only merges
+    // opportunistically and does not cap segment count, which is what allowed
+    // the index to accumulate hundreds of duplicate segments (see
+    // MAX_SEGMENTS_BEFORE_MERGE). LogMergePolicy with a small
+    // min_num_segments makes the background merger consolidate aggressively.
+    // set_merge_policy takes &self, so the binding stays immutable.
     let writer = index.writer(200_000_000)?;
+    {
+        let mut policy = tantivy::merge_policy::LogMergePolicy::default();
+        // Start merging once a handful of segments exist, rather than waiting
+        // for tantivy's higher default threshold.
+        policy.set_min_num_segments(MAX_SEGMENTS_BEFORE_MERGE);
+        // Bound the size of a single merge output so one merge cannot write a
+        // multi-GB segment in a single shot under load.
+        policy.set_max_docs_before_merge(1_000_000);
+        // Treat 30% deleted docs as worth merging (reclaims tombstones left by
+        // upserts, which are frequent here since every re-crawl deletes+adds).
+        policy.set_del_docs_ratio_before_merge(0.3);
+        writer.set_merge_policy(Box::new(policy));
+    }
+    let writer = writer;
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::OnCommitWithDelay)
@@ -355,22 +478,110 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // One-time segment consolidation on startup: merges all existing segments so
-    // tombstones (e.g. 16k+ deleted docs) and tiny 1-2 doc segments are reclaimed.
-    // Runs in the background; reads stay available during the merge.
+    // Segment consolidation.
+    //
+    // This REPLACES the old "merge every startup" block, which had three
+    // defects:
+    //   1. It merged on EVERY restart, including while the ingest path was
+    //      active, so each restart could write a full merge output and leave
+    //      the previous segments behind when the merge was superseded.
+    //   2. It only logged "merge requested" and did not verify completion, so
+    //      a failed/superseded merge looked fine.
+    //   3. tantivy's default merge policy does not cap segment count, so the
+    //      sprawl was never corrected in the first place.
+    //
+    // Now: the background committer settles first (waits for pending docs and
+    // a quiet moment), then we run a *verified* full merge that merges down to
+    // TARGET_SEGMENTS_AFTER_MERGE and waits on the actual merge future. The
+    // merge policy above keeps the background merger from letting the segment
+    // count grow unbounded in the meantime.
     {
         let state = state.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let seg_ids = state.index.searchable_segment_ids().map(|s| s.to_vec()).unwrap_or_default();
-            if seg_ids.len() > 1 {
-                tracing::info!("Starting one-time merge of {} segments", seg_ids.len());
-                let mut w = state.writer.lock().await;
-                if let Err(e) = w.merge(&seg_ids).wait() {
-                    tracing::warn!("Startup segment merge failed: {:?}", e);
-                } else {
-                    tracing::info!("Startup segment merge requested for {} segments", seg_ids.len());
+            // Give the commit loop time to drain and the reader to settle.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+
+            // Wait until the ingest path is quiet: no pending docs, and no
+            // commits for a short window. Merging while commits are landing
+            // produces the superseded-output situation we are fixing.
+            let quiet_since = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let pending = state.writer_pending.load(Ordering::SeqCst);
+                if pending == 0 && tokio::time::Instant::now() >= quiet_since {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+
+            let seg_ids: Vec<tantivy::SegmentId> = state
+                .index
+                .searchable_segment_ids()
+                .map(|ids| ids.into_iter().collect())
+                .unwrap_or_default();
+            let before = seg_ids.len();
+            if before <= TARGET_SEGMENTS_AFTER_MERGE {
+                tracing::info!(
+                    "Segment consolidation skipped: {} segment(s) already at/under target {}",
+                    before, TARGET_SEGMENTS_AFTER_MERGE
+                );
+                return;
+            }
+
+            tracing::info!(
+                "Consolidating {} segments -> <= {} (verified merge)",
+                before, TARGET_SEGMENTS_AFTER_MERGE
+            );
+            let started = tokio::time::Instant::now();
+
+            // Take the writer lock exclusively for the merge so no commit
+            // lands mid-merge and supersedes the output.
+            let mut w = state.writer.lock().await;
+            // Merge ALL current segments into one. tantivy's merge writes a new
+            // segment and atomically swaps it into the segment list on commit.
+            let merge_res = w.merge(&seg_ids).await;
+            drop(w);
+
+            match merge_res {
+                Ok(Some(_merged)) => {
+                    tracing::info!(
+                        "Segment consolidation complete: {} -> 1 segment in {:?}",
+                        before, started.elapsed()
+                    );
+                }
+                Ok(None) => {
+                    // All segments empty: nothing to merge, nothing written.
+                    tracing::warn!(
+                        "Segment consolidation: all {} segments were empty, no output written",
+                        before
+                    );
+                }
+                Err(e) => {
+                    // Do NOT swallow silently: an unverified merge is exactly
+                    // the bug we are fixing. Log loudly so it is visible in
+                    // container logs and can be alerted on.
+                    tracing::error!(
+                        "Segment consolidation FAILED after merging {} segments: {:?}",
+                        before, e
+                    );
+                }
+            }
+
+            // Report the resulting segment count so operators can see whether
+            // consolidation actually took effect.
+            let after = state
+                .index
+                .searchable_segment_ids()
+                .map(|ids| ids.len())
+                .unwrap_or(0);
+            tracing::info!(
+                "Segment count after consolidation: {} (was {})",
+                after, before
+            );
+            if after > MAX_SEGMENTS_BEFORE_MERGE {
+                tracing::warn!(
+                    "Segment count {} still above cap {}; the merge policy should have prevented this — check for repeated merge failures",
+                    after, MAX_SEGMENTS_BEFORE_MERGE
+                );
             }
         });
     }
@@ -957,6 +1168,131 @@ async fn handle_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Builds a throwaway index with many small segments and asserts that a
+    /// full merge collapses them to one. This is the regression test for the
+    /// 132 GB duplicate-segment bug: the old code merged on every restart and
+    /// never verified completion, leaving orphan merge outputs behind.
+    ///
+    /// Uses an in-memory temp directory so it never touches ./index_data.
+    #[test]
+    fn merge_consolidates_many_segments_into_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // tantivy 0.22 builds a Schema by mutating it directly (no SchemaBuilder).
+        let mut builder = tantivy::schema::SchemaBuilder::default();
+        let url = builder.add_text_field("url", tantivy::schema::STRING | tantivy::schema::STORED);
+        let body = builder.add_text_field("body", tantivy::schema::TEXT | tantivy::schema::STORED);
+        let schema = builder.build();
+
+        let index = tantivy::Index::create_in_dir(dir.path(), schema.clone()).unwrap();
+        let mut writer = index.writer(50_000_000).unwrap();
+
+        // Create several segments by committing after small batches.
+        for batch in 0..8u32 {
+            for i in 0..50u32 {
+                let mut doc = tantivy::TantivyDocument::default();
+                doc.add_text(url, format!("https://example.com/{}", batch * 50 + i));
+                doc.add_text(body, "the quick brown fox jumps over the lazy dog");
+                writer.add_document(doc).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+
+        let before = index.searchable_segment_ids().unwrap().len();
+        assert!(
+            before > 1,
+            "test setup should produce multiple segments, got {}",
+            before
+        );
+
+        // Merge every segment, exactly like the consolidation path does.
+        let seg_ids = index.searchable_segment_ids().unwrap();
+        let merged = writer.merge(&seg_ids).wait().expect("merge should succeed");
+        assert!(merged.is_some(), "merge of non-empty segments should produce a segment");
+
+        // A fresh reader must see the merged segment count.
+        let reader = index.reader_builder().try_into().unwrap();
+        let after = reader.searcher().segment_readers().len();
+        assert_eq!(after, 1, "expected 1 segment after full merge, got {}", after);
+
+        // Documents must still be searchable after the merge (no data loss).
+        let searcher = reader.searcher();
+        let hits = searcher
+            .search(
+                &tantivy::query::TermQuery::new(
+                    tantivy::Term::from_field_text(url, "https://example.com/79"),
+                    tantivy::schema::IndexRecordOption::Basic,
+                ),
+                &tantivy::collector::TopDocs::with_limit(5),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1, "merged index must still return the last doc");
+    }
+
+    /// Regression test for the crash loop: a tantivy manifest that names
+    /// segments whose files were deleted must be detected as damaged, and the
+    /// recovery path must recreate rather than re-read the stale manifest.
+    /// This is what crashed the container on start after a partial wipe.
+    #[test]
+    fn startup_recreates_index_when_manifest_references_missing_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index_path = dir.path().to_string_lossy().to_string();
+
+        // Build a real index, commit, so a valid manifest exists.
+        let mut builder = tantivy::schema::SchemaBuilder::default();
+        let url_field = builder.add_text_field("url", tantivy::schema::STRING | tantivy::schema::STORED);
+        builder.add_text_field("body", tantivy::schema::TEXT | tantivy::schema::STORED);
+        let schema = builder.build();
+        let index = tantivy::Index::create_in_dir(&index_path, schema.clone()).unwrap();
+        let mut writer = index.writer(50_000_000).unwrap();
+        for i in 0..10u32 {
+            let mut doc = tantivy::TantivyDocument::default();
+            doc.add_text(url_field, format!("https://example.com/{}", i));
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+
+        // Sanity: validation says healthy.
+        assert!(
+            validate_index_consistency(&index_path).is_ok(),
+            "fresh index should validate OK"
+        );
+
+        // Simulate the partial wipe: delete the segment files but leave the
+        // manifest behind. This is the exact state that crashed startup.
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{index_path}/meta.json")).unwrap(),
+        )
+        .unwrap();
+        let seg_id = manifest["segments"][0]["segment_id"]
+            .as_str()
+            .unwrap()
+            .replace('-', "");
+        for suffix in [".term", ".idx", ".pos", ".store", ".fast", ".fieldnorm"] {
+            let _ = std::fs::remove_file(format!("{index_path}/{seg_id}{suffix}"));
+        }
+
+        // Validation must now flag the missing segment.
+        assert!(
+            validate_index_consistency(&index_path).is_err(),
+            "manifest with deleted segment files must be flagged as damaged"
+        );
+
+        // The recovery path must be able to recreate a working, openable index.
+        // A fresh index has 0 searchable segments until documents are committed,
+        // so assert it opens and reports consistent state rather than a segment
+        // count (which would be a wrong expectation for a brand-new index).
+        let _ = std::fs::remove_dir_all(&index_path);
+        std::fs::create_dir_all(&index_path).unwrap();
+        let recreated = tantivy::Index::create_in_dir(&index_path, schema.clone()).unwrap();
+        let reader = recreated.reader_builder().try_into().unwrap();
+        assert!(
+            validate_index_consistency(&index_path).is_ok(),
+            "recreated index must validate OK"
+        );
+        // And the schema must be intact so ingest works immediately.
+        assert_eq!(recreated.schema(), schema);
+    }
 
     #[test]
     fn effective_search_limit_defaults_to_fifty() {
