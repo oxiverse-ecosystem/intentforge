@@ -534,6 +534,7 @@ dependencies = [
  "serde_json",
  "sled",
  "tantivy",
+ "tempfile",
  "tokio",
  "tower-http",
  "tracing",

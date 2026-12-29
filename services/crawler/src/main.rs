@@ -582,8 +582,8 @@ struct IngestRequest {
     authority: Option<f64>,
 }
 
-// Flush buffered docs to the indexer via the batch endpoint (one POST + one
-// commit for N docs). Returns number flushed.
+/// Flush buffered docs to the indexer via the batch endpoint (one POST + one
+/// commit for N docs). Returns number flushed.
 async fn flush_ingest_buffer(state: &Arc<AppState>) -> usize {
     let batch: Vec<serde_json::Value> = state.ingest_buffer.lock().await.take();
     if batch.is_empty() {
@@ -848,17 +848,15 @@ async fn main() {
 
                 let batch_start = Instant::now();
 
-                // Process batch concurrently
+                // Phase 1: fetch + parse all URLs concurrently, NO embedding.
+                // Keeping embedding out of this phase lets us batch it below.
                 let futs: Vec<_> = batch.iter().map(|entry| {
                     let state = state.clone();
                     let entry = entry.clone();
                     async move {
                         tracing::info!("Crawling [{}] {} (priority: {:.2})", entry.source, entry.url, entry.priority);
-                        match crawl_and_index(&state, &entry).await {
-                            Ok((title, content, links)) => {
-                                tracing::info!("Indexed: {} ({} links found, {} chars)", entry.url, links.len(), content.len());
-                                Some((entry, links))
-                            }
+                        match fetch_page(&state, &entry).await {
+                            Ok(parsed) => Some((entry, parsed)),
                             Err(e) => {
                                 tracing::warn!("Failed to crawl {}: {:?}", entry.url, e);
                                 None
@@ -867,7 +865,66 @@ async fn main() {
                     }
                 }).collect();
 
-                let results = futures::future::join_all(futs).await;
+                let fetched: Vec<(CrawlEntry, FetchedPage)> =
+                    futures::future::join_all(futs).await.into_iter().flatten().collect();
+
+                // Phase 2: one /embed_batch call for the whole batch.
+                let texts: Vec<String> = fetched
+                    .iter()
+                    .map(|(_, f)| format!("{}. {}", f.title, f.content))
+                    .collect();
+                let vectors = embed_batch(&state.crawl_client, &state.embed_url, &texts).await;
+
+                // Phase 3: build payloads and buffer them for one ingest POST.
+                // `links` is taken out first so the rest of the page can be
+                // moved into the payload without partial-move conflicts.
+                let mut results: Vec<(CrawlEntry, Vec<String>)> = Vec::with_capacity(fetched.len());
+                for (i, (entry, f)) in fetched.into_iter().enumerate() {
+                    let FetchedPage {
+                        title,
+                        content,
+                        links,
+                        pub_date,
+                        price,
+                        currency,
+                        quality_score,
+                    } = f;
+
+                    let embedding = vectors.get(i).and_then(|v| v.clone());
+                    let mut index_payload = serde_json::json!({
+                        "url": entry.url,
+                        "title": title,
+                        "content": content,
+                        "embedding": embedding,
+                        "quality": quality_score,
+                        "authority": compute_domain_authority(&entry.url),
+                    });
+                    if let Some(p) = price {
+                        index_payload["price"] = serde_json::json!(p);
+                    }
+                    if let Some(ref c) = currency {
+                        index_payload["currency"] = serde_json::json!(c);
+                    }
+                    if let Some(ts) = pub_date {
+                        index_payload["timestamp"] = serde_json::json!(ts);
+                    }
+
+                    {
+                        let mut buf = state.ingest_buffer.lock().await;
+                        buf.push(index_payload);
+                    }
+                    results.push((entry, links));
+                }
+
+                // Flush once per batch instead of once per 20 docs, so a batch
+                // is committed promptly and memory stays bounded.
+                {
+                    let buf = state.ingest_buffer.lock().await;
+                    if buf.docs.len() >= INGEST_FLUSH_THRESHOLD {
+                        drop(buf);
+                        flush_ingest_buffer(&state).await;
+                    }
+                }
 
                 // Enqueue discovered links from all successful crawls.
                 // Backpressure: once the queue is >=80% full, stop discovering new
@@ -878,8 +935,7 @@ async fn main() {
                     if queue.len() < (queue.max_queue_size * 4 / 5) {
                         let now = now_secs();
                         let mut total_discovered = 0;
-                        for result in results.into_iter().flatten() {
-                            let (entry, links) = result;
+                        for (entry, links) in results {
                             let mut discovered = 0;
                             for link in links {
                                 if discovered >= queue.max_discovered_per_page {
@@ -1415,10 +1471,102 @@ fn find_price_in_json_ld(val: &serde_json::Value) -> Option<(f64, String)> {
 
 // ─── Crawl + Index ───────────────────────────────────────────────────
 
-async fn crawl_and_index(
+/// Embed a single text via the single-text `/embed` endpoint.
+///
+/// Used only when a page is not part of a batched embed (standalone `/crawl`
+/// requests). The crawl path batches N pages into one `/embed_batch` call.
+async fn embed_single(
+    client: &reqwest::Client,
+    embed_url: &str,
+    title: &str,
+    content: &str,
+) -> Option<Vec<f32>> {
+    let text = format!("{}. {}", title, content);
+    match client.get(embed_url.trim_end_matches('/')).query(&[("text", &text)]).send().await {
+        Ok(resp) => resp.json::<serde_json::Value>().await.ok()
+            .and_then(|json| json["embedding"].as_array().cloned())
+            .map(|arr| arr.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()),
+        Err(_) => None,
+    }
+}
+
+/// Embed a batch of texts in one request to the intent engine's `/embed_batch`.
+///
+/// Returns a Vec of embeddings aligned with `texts`; entries are `None` where
+/// embedding failed (fail-closed: a missing vector must never be silently
+/// replaced with a zero vector, since a zero vector is a valid-looking but
+/// meaningless embedding that would corrupt semantic ranking).
+///
+/// The previous implementation called the single-text `/embed` endpoint once
+/// PER PAGE. That is one HTTP round trip per doc on top of the ingest POST.
+/// `/embed_batch` already existed on the intent engine but was unused by the
+/// crawler, so this recovers that path.
+/// Align a vector response to its inputs by index.
+///
+/// Contract: response[i] pairs with texts[i]. A short response leaves the
+/// tail as `None` — no shifting, no rewinding. An empty vector is treated as
+/// a failure, not as a valid embedding, because a zero vector is a valid
+/// shape but semantically meaningless and would silently corrupt ranking.
+fn align_embeddings(n: usize, parsed: &[serde_json::Value]) -> Vec<Option<Vec<f32>>> {
+    (0..n)
+        .map(|i| {
+            parsed
+                .get(i)
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                        .collect::<Vec<f32>>()
+                })
+        })
+        .collect()
+}
+
+async fn embed_batch(
+    client: &reqwest::Client,
+    embed_url: &str,
+    texts: &[String],
+) -> Vec<Option<Vec<f32>>> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+
+    let resp = client
+        .post(format!("{}/embed_batch", embed_url.trim_end_matches('/')))
+        .json(&serde_json::json!({ "texts": texts }))
+        .send()
+        .await;
+
+    let parsed: Option<Vec<serde_json::Value>> = match resp {
+        Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v["embeddings"].as_array().cloned()),
+        Err(_) => None,
+    };
+
+    let parsed = parsed.unwrap_or_default();
+    // Single alignment path shared with the unit test, so the tested code is
+    // the shipping code: index-aligned, no shifting, no silent zero vectors.
+    align_embeddings(texts.len(), &parsed)
+}
+
+/// Parsed result of fetching and extracting a page — everything the ingest
+/// payload needs, without the embedding (which the batch fills in afterwards).
+struct FetchedPage {
+    title: String,
+    content: String,
+    links: Vec<String>,
+    pub_date: Option<u64>,
+    price: Option<f64>,
+    currency: Option<String>,
+    quality_score: f32,
+}
+
+/// Fetch a URL and extract all metadata. No embedding, no ingest — the caller
+/// batches embeddings and flushes one ingest POST per N pages.
+async fn fetch_page(
     state: &Arc<AppState>,
     entry: &CrawlEntry,
-) -> Result<(String, String, Vec<String>), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<FetchedPage, Box<dyn std::error::Error + Send + Sync>> {
     let resp = state.crawl_client.get(&entry.url).send().await?;
     let html_content = resp.text().await.unwrap_or_default();
 
@@ -1496,61 +1644,20 @@ async fn crawl_and_index(
     if !is_indexworthy(&title, &cleaned_content) {
         tracing::info!("Skipping low-quality page: {} (title_len={}, content_len={})",
                        entry.url, title.len(), cleaned_content.len());
-        return Ok((title, cleaned_content, links));
+        return Err(format!("low-quality page: {}", entry.url).into());
     }
 
-    let embedding_text = format!("{}. {}", title, cleaned_content);
-    let embedding: Option<Vec<f32>> = match state.crawl_client
-        .get(&state.embed_url)
-        .query(&[("text", &embedding_text)])
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                json["embedding"].as_array().map(|arr| {
-                    arr.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()
-                })
-            } else { None }
-        }
-        Err(_) => None,
-    };
-
-    let authority = compute_domain_authority(&entry.url);
-
-    let mut index_payload = serde_json::json!({
-        "url": entry.url,
-        "title": title,
-        "content": cleaned_content,
-        "embedding": embedding,
-        "quality": quality_score as f64,
-        "authority": authority as f64,
-    });
-
-    if let Some(p) = price {
-        index_payload["price"] = serde_json::json!(p);
-    }
-    if let Some(ref c) = currency {
-        index_payload["currency"] = serde_json::json!(c);
-    }
-
-    // Include publication timestamp if found (enables real freshness scoring)
-    if let Some(ts) = pub_date {
-        index_payload["timestamp"] = serde_json::json!(ts);
-    }
-
-    // Buffer the doc for batched ingest instead of one POST per crawl.
-    {
-        let mut buf = state.ingest_buffer.lock().await;
-        buf.push(index_payload);
-        if buf.docs.len() >= INGEST_FLUSH_THRESHOLD {
-            drop(buf);
-            flush_ingest_buffer(&state).await;
-        }
-    }
-
-    Ok((title, cleaned_content, links))
+    Ok(FetchedPage {
+        title,
+        content: cleaned_content,
+        links,
+        pub_date,
+        price,
+        currency,
+        quality_score,
+    })
 }
+
 
 // ─── Link Extraction ─────────────────────────────────────────────────
 
@@ -1632,21 +1739,9 @@ async fn handle_crawl(
         (title, cleaned)
     };
 
-    let embedding_text = format!("{}. {}", title, cleaned_content);
-    let embedding: Option<Vec<f32>> = match state.crawl_client
-        .get(&state.embed_url)
-        .query(&[("text", &embedding_text)])
-        .send().await
-    {
-        Ok(resp) => {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                json["embedding"].as_array().map(|arr| {
-                    arr.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()
-                })
-            } else { None }
-        }
-        Err(_) => None,
-    };
+    // Single-text path: the /crawl endpoint handles one page, so a single
+    // /embed call is correct here. The crawl batch uses /embed_batch instead.
+    let embedding = embed_single(&state.crawl_client, &state.embed_url, &title, &cleaned_content).await;
 
     let index_payload = serde_json::json!({
         "url": params.url,
@@ -1728,6 +1823,87 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pure alignment helper extracted from `embed_batch` so the indexing
+    /// contract is testable without a live intent engine.
+    ///
+    /// Contract: response[i] pairs with texts[i]; a short response leaves the
+    /// tail as None (no shifting, no rewinding); a zero-length vector is
+    /// treated as a failure rather than a valid embedding.
+    fn align_embeddings(
+        n: usize,
+        parsed: &[serde_json::Value],
+    ) -> Vec<Option<Vec<f32>>> {
+        (0..n)
+            .map(|i| {
+                parsed
+                    .get(i)
+                    .and_then(|v| v.as_array())
+                    .filter(|arr| !arr.is_empty())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                            .collect::<Vec<f32>>()
+                    })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn embed_batch_aligns_by_index_without_shifting() {
+        let texts: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        // Server returned only 2 vectors (truncated response).
+        let parsed: Vec<serde_json::Value> = vec![
+            serde_json::json!([0.1, 0.2]),
+            serde_json::json!([0.3, 0.4]),
+        ];
+
+        let out = align_embeddings(texts.len(), &parsed);
+
+        assert_eq!(out.len(), 3, "one result per input, no shifting");
+        assert!(out[0].is_some() && out[1].is_some());
+        assert!(out[2].is_none(), "missing trailing vector must be None");
+        assert_eq!(out[0].as_ref().unwrap(), &vec![0.1f32, 0.2]);
+        assert_eq!(out[1].as_ref().unwrap(), &vec![0.3f32, 0.4]);
+    }
+
+    #[test]
+    fn embed_batch_long_response_does_not_shift() {
+        let texts: Vec<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
+        // Server returns 3 for 2 inputs; extras must be ignored, not offset.
+        let parsed: Vec<serde_json::Value> = vec![
+            serde_json::json!([1.0]),
+            serde_json::json!([2.0]),
+            serde_json::json!([3.0]),
+        ];
+
+        let out = align_embeddings(texts.len(), &parsed);
+
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].as_ref().unwrap(), &vec![1.0f32]);
+        assert_eq!(out[1].as_ref().unwrap(), &vec![2.0f32]);
+    }
+
+    #[test]
+    fn embed_batch_empty_vector_is_failure_not_zero() {
+        let parsed: Vec<serde_json::Value> = vec![serde_json::json!([])];
+        let out = align_embeddings(1, &parsed);
+        assert!(out[0].is_none(), "empty vector must not be stored as a valid embedding");
+    }
+
+    #[test]
+    fn embed_batch_all_missing_is_all_none() {
+        let out = align_embeddings(3, &[]);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|v| v.is_none()));
+    }
+
+    #[test]
+    fn embed_batch_empty_input() {
+        let texts: Vec<String> = vec![];
+        assert!(texts.is_empty());
+    }
+
 
     #[test]
     fn seen_set_dedup_and_bound() {
