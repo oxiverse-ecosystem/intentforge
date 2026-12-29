@@ -686,6 +686,8 @@ struct IndexerResult {
     price: Option<f64>,
     #[serde(default)]
     currency: Option<String>,
+    #[serde(default)]
+    timestamp: Option<u64>,
 }
 
 fn default_indexer_quality() -> f32 { 1.0 }
@@ -5652,7 +5654,8 @@ async fn handle_shopping(
             // A zero wall is safe with no special case: the wave loop starts no
             // fetch, facts already copied from the shopping block stay attached,
             // and everything else keeps its honest null provenance.
-            let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed());
+            let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed())
+                .min(std::time::Duration::from_millis(1500));
             enrich_with_commerce_par(
                 arr,
                 move |url: String| {
@@ -8133,10 +8136,19 @@ fn geo_relevance_score(title: &str, content: &str, url: &str, geo: &geoloc::GeoL
     }
     if let Some(ref code) = geo.country_code {
         let code_lower = code.to_lowercase();
-        if url.to_lowercase().ends_with(&format!(".{}", code_lower))
-            || url.to_lowercase().contains(&format!("/{}", code_lower))
+        let host_lower = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+            .unwrap_or_default();
+        if host_lower.ends_with(&format!(".{}", code_lower))
+            || url.to_lowercase().contains(&format!("/{}/", code_lower))
         {
-            boost = boost.max(0.12);
+            boost = boost.max(0.15);
+        }
+        if code_lower == "in"
+            && (text.contains('₹') || text.contains(" inr") || text.contains("rs.") || text.contains("rs "))
+        {
+            boost = boost.max(0.15);
         }
     }
 
@@ -10943,6 +10955,36 @@ fn merge_local_and_web(
     // 1. Add local results first (they have richer content)
     for r in local {
         let norm = normalize(&r.url);
+        let indexed_price = r.price.filter(|&p| p > 0.0 && p.is_finite());
+        let (commerce, commerce_provenance) = if let Some(p) = indexed_price {
+            let host = url_host(&r.url);
+            let prov_url = Some(r.url.clone());
+            let src = Some("indexed_schema".to_string());
+            let obs = r.timestamp;
+            let facts = OfferFacts {
+                price: Some(p),
+                currency: r.currency.clone(),
+                name: Some(r.title.clone()),
+                merchant: if host.is_empty() { None } else { Some(host) },
+                ..Default::default()
+            };
+            (
+                Some(CommerceBlock {
+                    url: prov_url.clone(),
+                    observed_at: obs,
+                    source: src.clone(),
+                    data: Some(facts),
+                }),
+                Some(CommerceBlock {
+                    url: prov_url,
+                    observed_at: obs,
+                    source: src,
+                    data: None,
+                }),
+            )
+        } else {
+            (None, None)
+        };
         let entry = MergedResult {
             url: r.url,
             title: r.title,
@@ -10952,13 +10994,13 @@ fn merge_local_and_web(
             sources: vec!["local".to_string()],
             is_local: true,
             published_date: None,
-            price: r.price.map(|p| p.to_string()),
+            price: indexed_price.map(|p| p.to_string()),
             currency: r.currency,
             quality: r.quality,
             post_cal_cap: None,
             engine_trust_mult: 1.0,
-            commerce: None,
-            commerce_provenance: None,
+            commerce,
+            commerce_provenance,
         };
         url_to_idx.insert(norm, merged.len());
         merged.push(entry);
@@ -14946,6 +14988,7 @@ async fn main() {
         .route("/images", get(handle_images))
         .route("/videos", get(handle_videos))
         .route("/news", get(handle_news))
+        .route("/shopping", get(handle_shopping))
         .route("/spellcheck", get(handle_spellcheck))
         .route("/analyze", get(handle_analyze))
         .route("/inspect", get(handle_inspect))
@@ -14956,7 +14999,6 @@ async fn main() {
         .merge(
             Router::new()
                 .route("/commerce/extract", post(handle_commerce_extract))
-                .route("/shopping", get(handle_shopping))
                 .route("/goals", get(goals::handle_list_goals).post(goals::handle_create_goal))
                 .route("/goals/quick", post(goals::handle_quick_roadmap))
                 .route("/goals/:goal_id", get(goals::handle_get_goal))
@@ -17216,11 +17258,11 @@ async fn handle_search(
         );
         let s_client = client.clone();
         let task = tokio::spawn(async move {
-            let resp = match tokio::time::timeout(Duration::from_millis(1200), s_client.get(&shop_url).send()).await {
+            let resp = match tokio::time::timeout(Duration::from_millis(600), s_client.get(&shop_url).send()).await {
                 Ok(Ok(r)) => r,
                 _ => return Ok::<SearxResponse, anyhow::Error>(SearxResponse { results: vec![], unresponsive_engines: vec![] }),
             };
-            let raw = match tokio::time::timeout(Duration::from_millis(1200), resp.text()).await {
+            let raw = match tokio::time::timeout(Duration::from_millis(600), resp.text()).await {
                 Ok(Ok(t)) => t,
                 _ => return Ok::<SearxResponse, anyhow::Error>(SearxResponse { results: vec![], unresponsive_engines: vec![] }),
             };
@@ -17230,7 +17272,7 @@ async fn handle_search(
                 Err(e) => { tracing::warn!("SearXNG shopping fan-out parse error: {}", e); Ok(SearxResponse { results: vec![], unresponsive_engines: vec![] }) }
             }
         });
-        match tokio::time::timeout(Duration::from_millis(1500), task).await {
+        match tokio::time::timeout(Duration::from_millis(800), task).await {
             Ok(Ok(v)) => v,
             Ok(Err(_)) => { tracing::warn!("SearXNG shopping task error"); Ok(SearxResponse { results: vec![], unresponsive_engines: vec![] }) }
             Err(_) => { tracing::warn!("SearXNG shopping task timed out (budget)"); Ok(SearxResponse { results: vec![], unresponsive_engines: vec![] }) }
@@ -20151,6 +20193,25 @@ let mut results = match tokio::task::spawn_blocking(move || {
             .collect::<Vec<_>>()
             .join(" ");
         r.content = clean::clean_result_content(&sanitize_text_content(&r.content), &r.title);
+    }
+
+    // Prune weak/floor tail junk when a strong on-topic cluster exists (>= 3
+    // results with score >= 0.25). Keeps sparse queries untouched while dropping
+    // unrelated 0.05-floor / weak-match-capped local noise from the bottom of
+    // strong SERPs (e.g. off-topic pages trailing behind 5 strong product hits).
+    {
+        let strong_count = results.iter().filter(|r| r.score >= 0.25).count();
+        if strong_count >= 3 {
+            let before_prune = results.len();
+            results.retain(|r| r.score > 0.055);
+            let pruned = before_prune - results.len();
+            if pruned > 0 {
+                tracing::info!(
+                    "TAIL-JUNK PRUNE: dropped {} weak/floor result(s) (<= 0.055) below {} strong result(s)",
+                    pruned, strong_count
+                );
+            }
+        }
     }
 
     // Drop results that became empty / fetch-error / boilerplate-only after cleaning.
@@ -23974,6 +24035,7 @@ mod hardcoding_ruling_tests {
             authority: 0.5,
             price: None,
             currency: None,
+            timestamp: None,
             quality: 0.8,
         }];
         let out = merge_local_and_web(
@@ -23999,6 +24061,7 @@ mod hardcoding_ruling_tests {
             authority: 0.5,
             price: None,
             currency: None,
+            timestamp: None,
             quality: 0.6,
         }];
         let out = merge_local_and_web(

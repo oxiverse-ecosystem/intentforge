@@ -111,6 +111,8 @@ struct SearchResult {
     price: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp: Option<u64>,
 }
 
 fn default_quality() -> f32 { 1.0 }
@@ -1055,6 +1057,7 @@ async fn handle_search(
                     quality,
                     price,
                     currency,
+                    timestamp: if ts > 0 { Some(ts) } else { None },
                 }
             })
             .collect();
