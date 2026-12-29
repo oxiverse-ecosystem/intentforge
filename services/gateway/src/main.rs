@@ -5654,20 +5654,23 @@ async fn handle_shopping(
             // A zero wall is safe with no special case: the wave loop starts no
             // fetch, facts already copied from the shopping block stay attached,
             // and everything else keeps its honest null provenance.
+            let has_indexed_commerce = arr.iter().any(|item| item.get("commerce").is_some());
             let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed())
-                .min(std::time::Duration::from_millis(1500));
-            enrich_with_commerce_par(
-                arr,
-                move |url: String| {
-                    let client = http_client.clone();
-                    async move {
-                        fetch_page_html(&client, &url).await
-                    }
-                },
-                second_pass_wall,
-                state.commerce_config.enrich_window,
-            )
-            .await;
+                .min(std::time::Duration::from_millis(1000));
+            if !has_indexed_commerce && second_pass_wall >= std::time::Duration::from_millis(600) {
+                enrich_with_commerce_par(
+                    arr,
+                    move |url: String| {
+                        let client = http_client.clone();
+                        async move {
+                            fetch_page_html(&client, &url).await
+                        }
+                    },
+                    second_pass_wall,
+                    state.commerce_config.enrich_window,
+                )
+                .await;
+            }
             // ROADMAP item 3: strict post-rank affiliate decoration (never reorders).
             // GATE: monetization is exact-model-only. Broad category queries
             // ("best wireless earbuds under 50 dollars") must never receive
@@ -20626,7 +20629,11 @@ let mut results = match tokio::task::spawn_blocking(move || {
 
     let shopping_fut = async {
         let shop_budget_ms = remaining_for_post_ms.min(1200);
-        if !is_commercial || shop_budget_ms < 250 {
+        let has_preindexed_commerce = paginated_results
+            .iter()
+            .take(state.commerce_config.enrich_window)
+            .any(|r| r.commerce.is_some());
+        if !is_commercial || shop_budget_ms < 500 || has_preindexed_commerce {
             return (None, std::collections::HashMap::<String, (String, Option<String>)>::new());
         }
         let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
