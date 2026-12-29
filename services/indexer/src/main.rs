@@ -612,10 +612,10 @@ async fn handle_search(
             }
         };
 
-        let limit = search_limit;
-        let top_docs = searcher.search(&query, &tantivy::collector::TopDocs::with_limit(limit)).unwrap_or_default();
+        let fetch_limit = (search_limit * 4).max(60).min(400);
+        let top_docs = searcher.search(&query, &tantivy::collector::TopDocs::with_limit(fetch_limit)).unwrap_or_default();
 
-        let title_hits: std::collections::HashSet<String> = searcher.search(&title_query, &tantivy::collector::TopDocs::with_limit(limit))
+        let title_hits: std::collections::HashSet<String> = searcher.search(&title_query, &tantivy::collector::TopDocs::with_limit(fetch_limit))
             .unwrap_or_default()
             .into_iter()
             .filter_map(|(_, addr)| {
@@ -643,6 +643,7 @@ async fn handle_search(
             "make","made","get","got","use","using","best","top","home","house","way","ways","like",
             "need","want","know","find","finds","help","helping","about","than","then","them","they",
             "does","did","doing","easy","simple","quick","guide","tutorial","recipe","recipes",
+            "price","prices","india","online","buy","cheap","cost","review","reviews",
         ];
         let q_distinctive: Vec<String> = q
             .split_whitespace()
@@ -868,6 +869,34 @@ async fn handle_search(
         }
         let mut results = diverse_results;
 
+        // For multi-term queries, drop zero-overlap crawl noise when at least
+        // one candidate shares a distinctive query term (prevents unrelated
+        // single-stopword matches like "price in india" from polluting results).
+        if q_distinctive_dedup.len() >= 2 {
+            let best_overlap = results
+                .iter()
+                .map(|r| {
+                    let hay = format!(" {} {}", r.title.to_lowercase(), r.content.to_lowercase());
+                    q_distinctive_dedup
+                        .iter()
+                        .filter(|t| hay.contains(&format!(" {} ", t)) || hay.contains(&format!("{}.", t)) || hay.contains(&format!("{} ", t)))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            if best_overlap >= 2 {
+                let min_overlap = (best_overlap + 1) / 2;
+                results.retain(|r| {
+                    let hay = format!(" {} {}", r.title.to_lowercase(), r.content.to_lowercase());
+                    let hits = q_distinctive_dedup
+                        .iter()
+                        .filter(|t| hay.contains(&format!(" {} ", t)) || hay.contains(&format!("{}.", t)) || hay.contains(&format!("{} ", t)))
+                        .count();
+                    hits >= min_overlap
+                });
+            }
+        }
+
         if let Some(max_score) = results.iter().map(|r| r.score).fold(None, |acc, s| {
             Some(match acc { Some(m) => s.max(m), None => s })
         }) {
@@ -878,7 +907,7 @@ async fn handle_search(
             }
         }
 
-        results.truncate(10);
+        results.truncate(search_limit);
         results
     }).await.unwrap_or_default();
 
