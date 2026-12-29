@@ -24035,6 +24035,7 @@ mod hardcoding_ruling_tests {
             authority: 0.5,
             price: None,
             currency: None,
+            timestamp: None,
             quality: 0.8,
         }];
         let out = merge_local_and_web(
@@ -24060,6 +24061,7 @@ mod hardcoding_ruling_tests {
             authority: 0.5,
             price: None,
             currency: None,
+            timestamp: None,
             quality: 0.6,
         }];
         let out = merge_local_and_web(
