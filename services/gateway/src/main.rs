@@ -8143,17 +8143,8 @@ fn geo_relevance_score(title: &str, content: &str, url: &str, geo: &geoloc::GeoL
         {
             boost = boost.max(0.15);
         }
-        const IN_RETAIL_HOSTS: &[&str] = &[
-            "flipkart.com", "myntra.com", "nykaa.com", "meesho.com",
-            "croma.com", "tatacliq.com", "jiomart.com", "snapdeal.com",
-            "ajio.com", "bigbasket.com", "vijaysales.com",
-        ];
         if code_lower == "in"
-            && (text.contains('₹')
-                || text.contains(" inr")
-                || text.contains("rs.")
-                || text.contains("rs ")
-                || IN_RETAIL_HOSTS.iter().any(|h| host_lower == *h || host_lower.ends_with(&format!(".{}", h))))
+            && (text.contains('₹') || text.contains(" inr") || text.contains("rs.") || text.contains("rs "))
         {
             boost = boost.max(0.15);
         }
