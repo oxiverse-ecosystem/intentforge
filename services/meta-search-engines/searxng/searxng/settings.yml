@@ -10,6 +10,11 @@ use_default_settings:
       # ── General web search ──
       - bing
       - brave
+      - duckduckgo
+      - startpage
+      - mojeek
+      - yahoo
+      - seznam
       - wikipedia
       - marginalia
       # ── Academic / technical (serve site:arxiv.org directly, independent of
@@ -86,43 +91,28 @@ outgoing:
 engines:
   # ── Primary engines (via VPN/Gluetun) ──
   - name: bing
-    disabled: false
-    # 2.5s (was 4.0s): bing through this VPN exit times out on ~half of queries,
-    # and SearXNG answers only when the slowest engine finishes — so a failing
-    # bing held EVERY VPN-instance response to the full 4.0s, overrunning the
-    # gateway's 3-4s latency target on its own. tor2 is the healthy path
-    # (15-20 results in 1.5-3.8s); the VPN instance only needs to contribute
-    # when it answers quickly.
+    disabled: true    # DISABLED 2026-12-29: Bing HTML endpoint serves poisoned/decoy
+                      # single-word & spam SERPs to non-browser HTTP clients.
     timeout: 2.5
 
   - name: brave
-    disabled: true    # DISABLED 2026-12-21: sustained suspension through the VPN
-                      # exit ("timeout" then "Suspended: timeout"). Probe over the
-                      # whole container lifetime: 0 results on every query while
-                      # burning the full 4.0s engine timeout — SearXNG waits for
-                      # every enabled engine, so this set a ~4.0s floor on EVERY
-                      # VPN-instance search and starved the gateway's 5s join.
-                      # Same failure mode already disabled brave on searxng2.
-                      # Re-enable only after the exit IP rotates off the suspension.
-    timeout: 4.0
+    disabled: false
+    timeout: 2.5
 
   - name: startpage
     engine: startpage
     shortcut: spg
-    disabled: true    # PROBE 2026-12-21: registers now, but every request through the
-                      # current VPN exit returns "timeout" then "Suspended: timeout"
-                      # (same exit-IP block that killed brave). Keep the engine:/
-                      # shortcut: keys so re-enabling after an exit rotation is trivial.
+    disabled: false
     timeout: 2.5
 
   - name: wikipedia
     disabled: false
-    timeout: 4.0
+    timeout: 2.5
 
   - name: mojeek
     engine: mojeek
     shortcut: mjk
-    disabled: true    # PROBE 2026-12-21: timed out on 4/4 queries through the VPN exit
+    disabled: false
     timeout: 2.5
 
   - name: yandex
@@ -131,8 +121,8 @@ engines:
 
   # ── New engines (via VPN) ──
   - name: duckduckgo
-    disabled: true   # DISABLED: CAPTCHA'd through ProtonVPN exit IPs 80%+ of the time
-    timeout: 5.0
+    disabled: false
+    timeout: 2.5
 
   - name: qwant
     engine: qwant
@@ -143,13 +133,13 @@ engines:
   - name: seznam
     engine: seznam
     shortcut: szn
-    disabled: true    # PROBE 2026-12-21: timed out on 4/4 queries through the VPN exit
+    disabled: false
     timeout: 2.5
 
   - name: yahoo
     engine: yahoo
     shortcut: yho
-    disabled: true    # PROBE 2026-12-21: timed out on 4/4 queries through the VPN exit
+    disabled: false
     timeout: 2.5
 
   - name: presearch
@@ -158,7 +148,7 @@ engines:
 
   - name: marginalia
     disabled: false
-    timeout: 4.0
+    timeout: 2.5
 
   # ── Academic engines (via VPN) ──
   - name: arxiv

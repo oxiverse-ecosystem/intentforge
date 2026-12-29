@@ -2877,8 +2877,7 @@ fn constraint_score(
     // Positive constraints: boost for each match (fuzzy matching)
     if !constraints.positive.is_empty() {
         let mut matched = 0;
-        for pos in &constraints.positive {
-            let pos_lower = pos.to_lowercase();
+        for pos in &constraints.positive {            let pos_lower = pos.to_lowercase();
             let pos_normalized: String = pos_lower.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
             let pos_words: Vec<&str> = pos_lower.split_whitespace().collect();
             let found = if pos_words.len() == 1 {
@@ -3091,6 +3090,14 @@ const NON_TOPICAL_QUERY_WORDS: &[&str] = &[
     "those", "my", "your", "our", "their", "me", "you", "i", "we", "they",
     "it", "its", "there", "here", "about", "into", "out", "up", "down",
     "best", "good", "great", "top", "better", "vs", "versus",
+    // Meta/verb words describing the KIND of answer sought, not the topic.
+    // "work" must never be a required positive term: "how does sled work"
+    // would then require pages to contain the verb "work", so a page about sled
+    // (the database) that doesn't use that word is demoted below pages about
+    // "sled workouts" that do. Same class as the question words above.
+    "work", "works", "working", "use", "using", "used", "make", "making",
+    "run", "running", "get", "gets", "look", "looks", "feel", "feels",
+    "start", "starts",
 ];
 
 fn sanitize_constraints(c: &Constraints) -> Constraints {
@@ -3231,6 +3238,45 @@ fn sanitize_constraints(c: &Constraints) -> Constraints {
             // dictionary / orphan pages. Signal-driven: a general English
             // question-word list, no per-query literals, no tuned thresholds.
             if NON_TOPICAL_QUERY_WORDS.contains(&pl.as_str()) { continue; }
+            // Split glued query scaffolding: the intent engine sometimes emits a
+            // positive phrase made of the query's own tokens with a verb in it,
+            // e.g. "sled work" for "how does sled work". Requiring the CONTIGUOUS
+            // phrase "sled work" drops genuine topic pages that never say those
+            // words adjacent ("Sled Workouts" pages match; sled-the-database pages
+            // that say "sled" + "database" don't). Re-parse into individual
+            // non-topical-stripped words so the constraint means "mentions these
+            // concepts", not "contains this exact string".
+            {
+                let tokens: Vec<&str> = pl.split_whitespace()
+                    .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+                    .filter(|w| w.len() >= 2)
+                    .filter(|w| !NON_TOPICAL_QUERY_WORDS.contains(w))
+                    .collect();
+                // Split ONLY when the phrase contains query scaffolding / a meta
+                // verb — not any common word. "sled work" (has meta verb "work")
+                // -> ["sled"], but "machine learning" / "natural language
+                // processing" / "merge policy" contain no scaffolding and stay
+                // glued. Question words ("how","what","does") in a phrase also
+                // indicate scaffolding.
+                const SCAFFOLD_WORDS: &[&str] = &[
+                    "work","works","working","use","using","used","make","making",
+                    "run","running","get","gets","look","looks","feel","feels",
+                    "start","starts","how","what","does","did","is","are","the",
+                    "a","an","of","to","in","on","for","with","and","or",
+                ];
+                let has_scaffold = pl.split_whitespace().any(|w| {
+                    let wc = w.trim_matches(|c: char| !c.is_alphanumeric());
+                    SCAFFOLD_WORDS.contains(&wc)
+                });
+                if has_scaffold && !tokens.is_empty() {
+                    for t in tokens {
+                        if !positive.iter().any(|x| x == t) {
+                            positive.push(t.to_string());
+                        }
+                    }
+                    continue;
+                }
+            }
             // A NEGATION MARKER or pure quantifier can never be a positive
             // requirement. "not from chinese brands and have usb c charging"
             // leaked `+not` into `positive`: the bare marker matches no page
@@ -5880,6 +5926,24 @@ fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
         Some(ref v) if matches!(v.as_str(), "1" | "true" | "yes" | "on") => true,
         _ => default,
     }
+}
+
+/// Diagnostic/behaviour toggle for the thin-results gate.
+///
+/// When ON (default), the "no multi-term match" branch still SKIPS the thin-result
+/// BOOST but keeps the existing result set and lets normal ranking order it (this
+/// is the fix for question-shaped queries whose only distinctive term is one word:
+/// the old gate required >=2 raw query-token matches and discarded the whole set,
+/// dropping correct local results in favour of web/video fallbacks).
+///
+/// When OFF, restores the old destructive behaviour (skip the entire merged set).
+/// Kept so the change can be A/B tested and rolled back without a rebuild of the
+/// surrounding logic.
+fn thin_results_preserve_on_off_topic() -> bool {
+    parse_bool_flag(
+        std::env::var("INTENTFORGE_THIN_PRESERVE_OFF_TOPIC").ok().as_deref(),
+        true, // default ON: the fix is the intended behaviour
+    )
 }
 
 fn affiliate_enabled_from_env() -> bool {
@@ -11023,6 +11087,13 @@ fn merge_local_and_web(
         "deploy", "deployment", "deploying", "master", "mastering", "learn", "learning",
         "start", "starting", "write", "writing", "build", "building", "create", "creating",
         "make", "making", "use", "using", "run", "running", "setup", "setting",
+        // Meta/verb words that describe the KIND of answer sought, not the topic.
+        // "work" must not be a required core topic term: "how does sled work"
+        // would otherwise require every page to contain the verb "work", so a
+        // page about sled (the database) that never says the word "work" gets
+        // overlap=0 and is crushed below pages about "sled workouts" that do.
+        // Same class as make/use/run/install: query scaffolding, not subject.
+        "work", "works", "working", "workflow",
         "install", "installing", "develop", "developing", "beginner", "beginners",
         "intermediate", "advanced", "production", "business", "complete", "ultimate",
         "essential", "practical", "basic", "basics", "how", "what", "why", "where",
@@ -11420,6 +11491,7 @@ fn merge_local_and_web(
     let is_comparison_query = comparison_entities.len() >= 2;
 
     let mut relevance_vec: Vec<f32> = Vec::with_capacity(merged.len());
+    let mut semantic_vec: Vec<f32> = Vec::with_capacity(merged.len());
 
     for r in merged.iter_mut() {
         // ── P13 (round-2026-08-20T1935Z): hard-drop adult/NSFW content ──
@@ -12765,18 +12837,30 @@ fn merge_local_and_web(
         // (e.g. English, a Romanised Hindi place name, "Tokyo") is unaffected; two
         // non-Latin sides are both left alone (we cannot judge them by script).
         let lang_mismatch_mult = {
-            let q_ascii_ratio = {
+            // Latin-script test: ASCII letters OR Unicode Latin-1 Supplement /
+            // Latin Extended-A/B (covers Polish a-o-sz-z-c, Czech r-s-c, Turkish
+            // s-g-i, Spanish n-a-e, Vietnamese, etc.). Using raw is_ascii() here
+            // misclassifies accented Latin pages as "non-Latin" (they carry many
+            // diacritics) and lets Polish/Czech/German results outrank the English
+            // answer to an English query. Treat all Latin ranges as Latin.
+            fn is_latin_script(c: &char) -> bool {
+                let cp = *c as u32;
+                c.is_ascii_alphabetic()
+                    || (0x00C0..=0x024F).contains(&cp)   // Latin-1 Supplement + Extended-A
+                    || (0x1E00..=0x1FFF).contains(&cp)   // Latin Extended-B + Additional
+            }
+            let q_latin_ratio = {
                 let chars: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).collect();
                 if chars.is_empty() { 1.0 } else {
-                    let non = chars.iter().filter(|c| !c.is_ascii()).count();
-                    (chars.len() - non) as f32 / chars.len() as f32
+                    let non_latin = chars.iter().filter(|c| !is_latin_script(*c)).count();
+                    (chars.len() - non_latin) as f32 / chars.len() as f32
                 }
             };
             let res_text = format!("{} {}", r.title, r.content);
             let tchars: Vec<char> = res_text.chars().filter(|c| !c.is_whitespace()).collect();
-            let res_ascii_ratio = if tchars.is_empty() { 1.0 } else {
-                let non = tchars.iter().filter(|c| !c.is_ascii()).count();
-                (tchars.len() - non) as f32 / tchars.len() as f32
+            let res_latin_ratio = if tchars.is_empty() { 1.0 } else {
+                let non_latin = tchars.iter().filter(|c| !is_latin_script(*c)).count();
+                (tchars.len() - non_latin) as f32 / tchars.len() as f32
             };
             // Query is Latin-script dominant AND result is non-Latin-script dominant.
             // 0.05 (not 0.25): when ALL results are non-Latin (e.g. Bing returning
@@ -12784,7 +12868,7 @@ fn merge_local_and_web(
             // is defeated by calibrate_scores' max-rescale — the Japanese results
             // still float to 1.0. 0.05 matches the video/audio cap floor so
             // cross-lingual junk stays below genuine on-topic results.
-            if q_ascii_ratio >= 0.85 && res_ascii_ratio < 0.50 {
+            if q_latin_ratio >= 0.85 && res_latin_ratio < 0.50 {
                 0.05
             } else {
                 1.0
@@ -12838,6 +12922,7 @@ fn merge_local_and_web(
         r.engine_trust_mult = engine_trust_mult;
         // Capture this result's relevance for the post-loop adaptive-floor pass.
         relevance_vec.push(relevance);
+        semantic_vec.push(semantic);
     }
 
     // ── Adult-intent + adult-marker detection (lifted above the off-topic drop) ──
@@ -13129,36 +13214,105 @@ fn merge_local_and_web(
                 if r.score > max_s { max_s = r.score; max_idx = Some(i); }
             }
             let top_relevance = max_idx.map(|i| relevance_vec.get(i).copied().unwrap_or(0.0)).unwrap_or(0.0);
-            let top_is_ontopic = top_relevance >= 0.35;
-            let query_terms_raw: Vec<&str> = query.split_whitespace()
-                .filter(|w| w.len() >= 2)
+            // The top result's semantic fit: for technical queries the top page can
+            // have low lexical TF-IDF (no literal term overlap) but strong semantic
+            // similarity, so the anchor must accept it — otherwise the boost is
+            // skipped and the scores stay crushed (e.g. "tantivy merge policy"
+            // scored 0.097 with max_sem 0.814 and got no boost).
+            let top_semantic = max_idx.map(|i| semantic_vec.get(i).copied().unwrap_or(0.0)).unwrap_or(0.0);
+            let top_is_ontopic = top_relevance >= 0.35 || top_semantic >= 0.5;
+            // Term counting must use TOPICAL tokens, not raw query words. The old
+            // code counted every token with >=2 chars, so "how does tantivy work"
+            // became ["how","does","tantivy","work"] and required >=2 matches —
+            // a page about the actual subject ("tantivy") matched only 1 and the
+            // ENTIRE result set was discarded (falling through to web/video).
+            // Question framing and stop words carry no topical signal, so exclude
+            // them; and when only one substantive topic term exists, a single
+            // topical match is a valid anchor (the old .max(2) made it unsatisfiable).
+            let framing: std::collections::HashSet<&str> = [
+                "how","what","why","when","where","which","who","whom","whose",
+                "does","do","did","is","are","was","were","be","been","being",
+                "can","could","should","would","will","shall","may","might","must",
+                "the","a","an","of","to","in","on","for","with","and","or","it",
+                "this","that","these","those","i","you","we","they","my","your",
+                "about","explain","explained","definition","meaning","work","works",
+            ].iter().copied().collect();
+            let query_terms_topical: Vec<String> = query.split_whitespace()
+                .map(|w| w.to_lowercase())
+                .filter(|w| w.len() >= 3)
+                .filter(|w| !framing.contains(w.as_str()))
                 .collect();
+            let query_terms_topical_refs: Vec<&str> =
+                query_terms_topical.iter().map(|s| s.as_str()).collect();
+            // Require a match on at least half the topical terms (min 1, max 3).
+            // Single-topic queries therefore need 1 match; two-term queries need 1
+            // (half) rather than an impossible 2; longer queries need a real majority.
+            let min_terms = if query_terms_topical.is_empty() {
+                1
+            } else {
+                ((query_terms_topical.len().min(3) / 2).max(1)).min(query_terms_topical.len())
+            };
             let has_good_result = merged.iter().enumerate().any(|(i, r)| {
                 let t_lower = r.title.to_lowercase();
                 let c_lower = r.content.to_lowercase();
-                let match_count = query_terms_raw.iter()
-                    .filter(|qt| t_lower.contains(*qt) || c_lower.contains(*qt))
+                // A result counts as topical if it matches a topical term in its
+                // TITLE (strong) or in content plus has relevance. Matching only
+                // incidental content tokens should not be enough to anchor a boost.
+                let title_match = query_terms_topical_refs
+                    .iter()
+                    .filter(|&&qt| t_lower.contains(qt))
                     .count();
-                let min_terms = (query_terms_raw.len().min(5) / 2).max(2); // at least 2 terms or half of query
-                // ALSO require the result to be genuinely relevant (single relevance
-                // gate), so a niche query can never amplify an off-topic page.
+                let content_match = query_terms_topical_refs
+                    .iter()
+                    .filter(|&&qt| c_lower.contains(qt))
+                    .count();
+                let match_count = title_match.max(content_match);
                 let rel = relevance_vec.get(i).copied().unwrap_or(0.0);
-                match_count >= min_terms && rel >= 0.2
+                // Per-result semantic (BERT) topical fit — the source of truth for
+                // topical fit; lexical overlap is the fallback. Technical queries
+                // often have ~0 lexical TF-IDF overlap but strong semantic similarity
+                // (e.g. "tantivy merge policy" vs a merge_policy doc), so anchor on
+                // whichever is genuinely high instead of requiring lexical matches
+                // the tokenizer may not produce.
+                let sem = semantic_vec.get(i).copied().unwrap_or(rel);
+                let topical_fit = rel.max(sem);
+                // Genuine anchor: a title match, or a strong content match with
+                // decent topical fit, or strong semantic similarity. This keeps an
+                // incidental single-token mention (e.g. "tantivy" in a spare-parts
+                // footer) from anchoring the boost.
+                let anchored = title_match >= 1
+                    || (content_match >= 1 && topical_fit >= 0.35)
+                    || sem >= 0.5;
+                // Topical-match threshold: 1 for single-topic queries, ≥ half of
+                // up-to-3 topical terms otherwise; a semantic anchor counts as 1.
+                let evidence = title_match + content_match + if sem >= 0.5 { 1 } else { 0 };
+                anchored && evidence >= min_terms.min(2) && topical_fit >= 0.2
             });
             if has_good_result && top_is_ontopic {
                 let boost_factor = (0.30 / max_score.max(0.01)).min(2.5);
                 tracing::info!(
-                    "THIN RESULTS: merged.len={} max_score={:.3} max_sem={:.3} boost={:.2}x",
-                    merged.len(), max_score, max_semantic, boost_factor
+                    "THIN RESULTS: merged.len={} max_score={:.3} max_sem={:.3} boost={:.2}x topical_terms={}",
+                    merged.len(), max_score, max_semantic, boost_factor,
+                    query_terms_topical.len()
                 );
                 for r in merged.iter_mut() {
                     r.score *= boost_factor;
                 }
+            } else if thin_results_preserve_on_off_topic() {
+                // FIX: do not discard the whole result set. Skip the boost only and
+                // let the existing results stand in normal ranking order. The old
+                // behaviour dropped correct local results (e.g. docs.rs for a
+                // question query) in favour of a web/video fallback.
+                tracing::info!(
+                    "THIN RESULTS: no topical anchor, keeping results unboosted (preserve mode): merged.len={} max_score={:.3} max_sem={:.3} topical_terms={:?}",
+                    merged.len(), max_score, max_semantic, query_terms_topical
+                );
             } else {
                 tracing::info!(
-                    "THIN RESULTS SKIPPED (no multi-term match): merged.len={} max_score={:.3} max_sem={:.3}",
+                    "THIN RESULTS SKIPPED (no multi-term match, preserve mode OFF): merged.len={} max_score={:.3} max_sem={:.3}",
                     merged.len(), max_score, max_semantic
                 );
+                merged.clear();
             }
         } else if max_score < 0.30 {
             tracing::info!(
@@ -17205,12 +17359,13 @@ async fn handle_search(
                                     }))
                                     .unwrap_or(false)
                             }).count() >= 5;
+                            let has_non_bing = data.results.iter().any(|r| r.engine != "bing");
                             results_inner.lock().unwrap().push((orig_idx, Ok(data.clone())));
                             if count > 0 {
                                 partial_collector_sub.lock().unwrap().push((orig_idx, Ok(data)));
                             }
                             let is_primary = urls_cloned[orig_idx].starts_with(&searxng_url());
-                            if (!has_site && count >= min_early_return) || site_early_ok {
+                            if (!has_site && count >= min_early_return && has_non_bing) || site_early_ok {
                                 tracing::info!(
                                     "SearXNG early return: {} results (is_primary={}, site_early_ok={}), skipping {} remaining instance(s)",
                                     count, is_primary, site_early_ok, futs.len()
@@ -19155,16 +19310,28 @@ async fn handle_search(
     });
 
     // 7. Feed Meta-Search Results into Crawl Queue
-    let crawl_urls: Vec<serde_json::Value> = web_results.iter()
-        .filter(|r| r.score > 0.3 && !r.content.is_empty() && r.title.len() > 10)
-        .take(20)
-        .map(|r| {
-            serde_json::json!({
-                "url": r.url,
-                "priority": r.score,
-                "source": format!("meta-search:{}", r.engine)
+    // Guard: never pollute the crawler queue with off-topic / garbage-cluster
+    // batches, and require per-URL semantic relevance before enqueueing.
+    let crawl_urls: Vec<serde_json::Value> = if is_garbage_cluster {
+        tracing::info!("Skipping crawl queue feed: garbage_cluster=true");
+        Vec::new()
+    } else {
+        web_results.iter()
+            .filter(|r| {
+                r.score > 0.3
+                    && !r.content.is_empty()
+                    && r.title.len() > 10
+                    && semantic_relevance_score(&q, &r.title, &r.content) >= 0.18
             })
-        }).collect();
+            .take(20)
+            .map(|r| {
+                serde_json::json!({
+                    "url": r.url,
+                    "priority": r.score,
+                    "source": format!("meta-search:{}", r.engine)
+                })
+            }).collect()
+    };
 
     if !crawl_urls.is_empty() {
         tracing::info!("Feeding {} URLs to crawl queue", crawl_urls.len());
@@ -19461,25 +19628,13 @@ async fn handle_search(
                 "ninety", "rupee", "rupees", "dollar", "dollars", "euro", "euros",
                 "pound", "pounds", "yen", "yuan", "franc", "francs", "peso", "pesos",
             ].iter().copied().collect();
-            intent.structured_constraints.positive.retain(|p| {
-                let pl = p.to_lowercase();
-                // Keep multi-word phrases (they're specific)
-                if pl.split_whitespace().count() > 1 {
-                    return true;
-                }
-                // Drop pure numbers and common words
-                if pl.chars().all(|c| c.is_numeric() || c == ' ') {
-                    return false;
-                }
-                if common_words.contains(pl.as_str()) {
-                    return false;
-                }
-                // Drop single very short words (< 3 chars)
-                if pl.len() < 3 {
-                    return false;
-                }
-                true
-            });
+            // DROP the query's own tokens glued into a phrase when one of them is
+            // a meta/verb word: "how does sled work" yields positive ["sled work"],
+            // but a genuine page about sled (the database) that mentions "sled" and
+            // "work" separately (or just "sled database") would fail the contiguous
+            // "sled work" phrase match and lose to pages that happen to say
+            // "Sled Workouts". Requiring the concepts instead of the glued phrase
+            // is both more accurate and more robust for question-shaped queries.
         }
 
         let has_only_negative = intent.structured_constraints.positive.is_empty()

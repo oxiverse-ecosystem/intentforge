@@ -80,7 +80,8 @@ outgoing:
 engines:
   # ── Fast engines via Tor (higher timeouts for Tor latency) ──
   - name: bing
-    disabled: false
+    disabled: true    # DISABLED 2026-12-29: Bing HTML endpoint serves poisoned/decoy
+                      # single-word & spam SERPs to non-browser HTTP clients.
     timeout: 4.0
 
   - name: startpage

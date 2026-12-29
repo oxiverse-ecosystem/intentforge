@@ -368,6 +368,10 @@ services:
       # Master switch for affiliate link decoration (0/false/off disables all
       # affiliate blocks across /search and /shopping).
       - INTENTFORGE_AFFILIATE_ENABLED=0
+      # Thin-results gate: ON (default) keeps off-topic-free results instead of
+      # discarding the whole set when no multi-term anchor exists. OFF restores
+      # the old destructive skip. Used for A/B testing only.
+      - INTENTFORGE_THIN_PRESERVE_OFF_TOPIC=1
       # Affiliate network keys (ROADMAP item 3). Absent => /shopping degrades to
       # `affiliate: null` (graceful). Set a value here only to exercise the path
       # locally; NEVER commit real keys. Production keys come from the runtime env.
