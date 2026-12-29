@@ -14149,8 +14149,9 @@ async fn handle_images(
         }
     };
 
+    // Fan-out to both SearXNG instances in parallel (VPN + Tor), bounded < 3.5s
     let searx1_fut = async {
-        match fetch_text_budgeted(state.http_client.clone(), searx_url.clone(), 12000).await {
+        match fetch_text_budgeted(state.http_client.clone(), searx_url.clone(), 3400).await {
             Some(raw) => parse_images(raw),
             None => { tracing::warn!("SearXNG1 image timed out/failed — empty"); vec![] }
         }
@@ -14161,7 +14162,7 @@ async fn handle_images(
             Some(u) => u,
             None => return vec![],
         };
-        match fetch_text_budgeted(state.http_client.clone(), url.clone(), 12000).await {
+        match fetch_text_budgeted(state.http_client.clone(), url.clone(), 2800).await {
             Some(raw) => parse_images(raw),
             None => { tracing::warn!("SearXNG2 image timed out/failed — empty"); vec![] }
         }
@@ -16183,6 +16184,7 @@ async fn handle_search(
     // fingerprint from the ORIGINAL query. Typo variants still share an entry;
     // structural operators never do (they are parsed only after a cache hit).
     let cache_key = search_cache_key(&q_corrected_cleaned, &q_trimmed, &page_key, &geo_key);
+    let full_cache_key = search_cache_key(&q_corrected_cleaned, &q_trimmed, "full", &geo_key);
     // Snapshot page path: reuse an immutable ranked list, so total/has_more and
     // page contents cannot drift between requests that hit different upstreams.
     if let Some(id) = params.snapshot_id.as_deref() {
@@ -16210,6 +16212,44 @@ async fn handle_search(
         tracing::info!("Cache hit for query: {}", q_corrected_cleaned);
         let value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
         return (axum::http::StatusCode::OK, Json(value));
+    }
+    // Full-list cache hit: slice the exact same post-filter ranked list for any
+    // (limit, offset) even when the client did not pass `snapshot_id`. This keeps
+    // `total` invariant to `limit` and eliminates no-snapshot pagination drift.
+    if let Some(full_cached) = state.cache.get(&full_cache_key) {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&full_cached) {
+            let req_limit = params.limit.or(params.count).or(params.n).unwrap_or(24);
+            let req_offset = params.offset.unwrap_or(0);
+            if let Some(all_results) = parsed.get("results").and_then(|r| r.as_array()).cloned() {
+                let total = all_results.len();
+                let mut page: Vec<serde_json::Value> = all_results
+                    .into_iter()
+                    .skip(req_offset)
+                    .take(req_limit)
+                    .collect();
+                let is_comm = parsed.get("_is_commercial").and_then(|v| v.as_bool()).unwrap_or(false);
+                let has_pbound = parsed.get("_has_price_bound").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.remove("_is_commercial");
+                    obj.remove("_has_price_bound");
+                    if is_comm {
+                        decorate_affiliate(&mut page, &state.affiliate_ctx);
+                    }
+                    if has_pbound {
+                        let verified_n = page.iter().filter(|r| r.get("price").map(|p| !p.is_null()).unwrap_or(false)).count();
+                        obj.insert("price_verified".to_string(), serde_json::json!(verified_n));
+                    }
+                    obj.insert("results".to_string(), serde_json::Value::Array(page));
+                    obj.insert("total".to_string(), serde_json::json!(total));
+                    obj.insert("limit".to_string(), serde_json::json!(req_limit));
+                    obj.insert("offset".to_string(), serde_json::json!(req_offset));
+                    obj.insert("has_more".to_string(), serde_json::json!(total > 0 && req_offset + req_limit < total));
+                }
+                let page_json = serde_json::to_string(&parsed).unwrap_or_default();
+                state.cache.put(cache_key.clone(), page_json, Duration::from_secs(300));
+                return (axum::http::StatusCode::OK, Json(parsed));
+            }
+        }
     }
 
     // 0b.x: Bound concurrency. Acquire a slot in the global search semaphore so
@@ -17068,18 +17108,17 @@ async fn handle_search(
         // was false for every request and this 6s wait was dead code. The tor2
         // branch budget just below already uses the correct
         // `contains("tor2") || contains("8081")` form; this now matches it.
-        if searx_urls.iter().any(|u| u.contains("tor2") || u.contains("8081"))
+        // Do not block the entire fan-out waiting for cold tor2 when primary
+        // non-tor SearXNG instances are in the fan-out; race them immediately.
+        let has_non_tor = searx_urls.iter().any(|u| !u.contains("tor2") && !u.contains("8081"));
+        if !has_non_tor
+            && searx_urls.iter().any(|u| u.contains("tor2") || u.contains("8081"))
             && !TOR2_WARM.load(std::sync::atomic::Ordering::SeqCst)
         {
             let mut waited = 0u64;
-            while waited < 6000 && !TOR2_WARM.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                waited += 500;
-            }
-            if TOR2_WARM.load(std::sync::atomic::Ordering::SeqCst) {
-                tracing::debug!("tor2 warmed during pre-query wait ({}ms)", waited);
-            } else {
-                tracing::warn!("tor2 still cold after 6s pre-query wait; querying anyway");
+            while waited < 2000 && !TOR2_WARM.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                waited += 250;
             }
         }
 
@@ -17278,11 +17317,11 @@ async fn handle_search(
             // instant the wait engaged, making the wait self-defeating. 12s still
             // leaves 18s of the 30s TimeoutLayer for the retry and the tail.
             let join_deadline = if has_site && tor2_in_fanout {
-                Duration::from_millis(6500)
-            } else if tor2_in_fanout {
                 Duration::from_millis(3800)
+            } else if tor2_in_fanout {
+                Duration::from_millis(2600)
             } else {
-                Duration::from_millis(3200)
+                Duration::from_millis(2500)
             };
             match tokio::time::timeout(join_deadline, searx_fut_with_timeout).await {
                 Ok(res) => {
@@ -17984,7 +18023,7 @@ async fn handle_search(
 
         if !retry_futs.is_empty() {
             let elapsed = search_start.elapsed();
-            let limit = Duration::from_millis(4500); // 4.5s overall target limit (handler budget is 5.5s)
+            let limit = Duration::from_millis(3200); // keep total /search latency < 4s
             // Allow contrastive-negative retries to bypass the elapsed-time skip (they
             // are critical for "alternative to X" queries and get a bounded 1s budget),
             // but still enforce the deadline for ordinary count-based retries.
@@ -18557,7 +18596,9 @@ async fn handle_search(
             // a 3-row page for a 10-row request. Skip the exclusion when what
             // survives could not fill the requested page — the survivors are then
             // ranked (and demoted) by the normal scoring path instead.
-            let page_target_sf = params.limit.or(params.count).or(params.n).unwrap_or(24);
+            // Use a fixed default floor (24) rather than the caller's `limit` so
+            // `total` and the ranked set never depend on requested page size.
+            let page_target_sf = 24usize;
             let floor_sf = page_target_sf.min(keep_indices.len());
             // `is_garbage_cluster` used to bypass the floor entirely, which is how a
             // degenerate SCORER (not a junk pool) still collapsed pages: for
@@ -18944,7 +18985,9 @@ async fn handle_search(
             // DEMOTED (score halved) so every clean result still outranks them.
             // No new recall, no fabrication: each restored row is an upstream hit
             // the constraint merely demoted; only its rank position changes.
-            let page_target = params.limit.or(params.count).or(params.n).unwrap_or(24).max(1);
+            // Use a fixed default floor (24) rather than the caller's `limit` so
+            // `total` and the ranked set never depend on requested page size.
+            let page_target = 24usize;
             if web_results.len() < page_target && !pre_dropped.is_empty() {
                 pre_dropped.sort_by(|a, b| b.score.partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -19870,7 +19913,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // DEMOTED to half score so every surviving row still outranks them. Only real
     // upstream hits (no fabrication) and nothing already present (no duplicates).
     if !constraint_dropped.is_empty() || !gate_dropped.is_empty() {
-        let page_target = params.limit.or(params.count).or(params.n).unwrap_or(24);
+        let page_target = 24usize;
         if results.len() < page_target {
             let mut seen: std::collections::HashSet<String> =
                 results.iter().map(|r| r.url.to_lowercase()).collect();
@@ -20073,7 +20116,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
     if let Ok(full_json) = serde_json::to_string(&results) {
         state.cache.put(format!("snap:{}", snapshot_id), full_json, Duration::from_secs(120));
     }
-    let mut paginated_results = results.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    let mut paginated_results = results.clone().into_iter().skip(offset).take(limit).collect::<Vec<_>>();
 
     // Backfill `published_date` only from an exact calendar date found in the
     // snippet/title (not from bare-year URL/text guesses like `YYYY-01-01`).
@@ -20117,12 +20160,6 @@ let mut results = match tokio::task::spawn_blocking(move || {
         }
         if snap_max.is_some() && intent.structured_constraints.price_max.is_none() {
             intent.structured_constraints.price_max = snap_max;
-        }
-        if price_bound_snapshot != (None, None, None, None) && priced_result_count == 0 {
-            let note = "price — constraint parsed and reported, but no returned result snippet carried a detectable price, so ranking used relevance/authority only (no hard narrowing)".to_string();
-            if !ignored.contains(&note) {
-                ignored.push(note);
-            }
         }
     }
     restore_reported_date_bounds(
@@ -20189,27 +20226,10 @@ let mut results = match tokio::task::spawn_blocking(move || {
             "date range — no returned result carried a parseable date, so filtering relied on the upstream engine only".to_string(),
         );
     }
-    if (sc.price_min.is_some() || sc.price_max.is_some()
-        || sc.price_lt.is_some() || sc.price_gt.is_some()) && priced_result_count == 0 {
-        // Name the unenforced bound explicitly so the response is honest:
-        // "you asked for this, we could not enforce it (no priced results)".
-        let bound_label = if let Some(v) = sc.price_lt {
-            format!("price:<{}", v)
-        } else if let Some(v) = sc.price_gt {
-            format!("price:>{}", v)
-        } else if let (Some(lo), Some(hi)) = (sc.price_min, sc.price_max) {
-            format!("price:{}-{}", lo, hi)
-        } else if let Some(lo) = sc.price_min {
-            format!("price:{}..", lo)
-        } else if let Some(hi) = sc.price_max {
-            format!("price:..{}", hi)
-        } else {
-            "price".to_string()
-        };
-        ignored.push(
-            format!("{} — no returned result carried a detectable price, so no results could be narrowed", bound_label),
-        );
-    }
+    let has_price_bound = sc.price_min.is_some()
+        || sc.price_max.is_some()
+        || sc.price_lt.is_some()
+        || sc.price_gt.is_some();
     if !sc.related.is_empty() {
         ignored.push(
             "related — effectiveness depends on upstream search-engine support for the related: operator".to_string(),
@@ -20253,30 +20273,23 @@ let mut results = match tokio::task::spawn_blocking(move || {
             );
         }
     }
-    // ─── Deep Result Mode / Direct Answer Extractor ─────────────────────
-    // For navigational, software download, or driver queries, identify the top candidate
-    // official page, crawl the page HTML for direct installer/executable download links (.exe, .msi, .zip, .dmg),
-    // and surface a structured `deep_result` object.
-    let mut deep_result: Option<DeepResult> = None;
+    // ─── Deep Result + Commercial Shopping Strip (parallel, latency-bounded < 4s) ───
     let is_download_or_nav = intent.intent == "navigational"
-        || intent.intent == "transactional"
         || DOWNLOAD_KEYWORDS.iter().any(|k| q.to_lowercase().contains(k))
         || intent.distribution.get("download").copied().unwrap_or(0.0) > 0.40;
 
-    if is_download_or_nav && !paginated_results.is_empty() {
+    let deep_target_info = if is_download_or_nav && !paginated_results.is_empty() {
         let vendor_domains = [
             "nvidia.com", "amd.com", "intel.com", "realtek.com", "microsoft.com",
             "dell.com", "hp.com", "lenovo.com", "asus.com", "msi.com", "gigabyte.com",
             "logitech.com", "corsair.com", "razer.com", "apple.com", "oracle.com",
             "python.org", "videolan.org", "github.com", "canonical.com", "ubuntu.com"
         ];
-
         let q_lower_deep = q.to_lowercase();
         let matched_brand_domain = vendor_domains.iter().find(|d| {
             let brand = d.split('.').next().unwrap_or(d);
             q_lower_deep.contains(brand) || (brand == "videolan" && q_lower_deep.contains("vlc"))
         });
-
         let best_vendor_idx = if let Some(target_d) = matched_brand_domain {
             paginated_results.iter().position(|r| r.url.contains(target_d))
         } else {
@@ -20284,7 +20297,6 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 vendor_domains.iter().any(|d| r.url.contains(d))
             })
         };
-
         let cand_idx = best_vendor_idx.unwrap_or(0);
         let cand_url = paginated_results[cand_idx].url.clone();
         let cand_title = paginated_results[cand_idx].title.clone();
@@ -20292,20 +20304,48 @@ let mut results = match tokio::task::spawn_blocking(move || {
             .ok()
             .and_then(|u| u.host_str().map(|h| h.to_string()))
             .unwrap_or_else(|| "Official Vendor".to_string());
-
         if !paginated_results[cand_idx].sources.contains(&"official_vendor".to_string()) {
             paginated_results[cand_idx].sources.push("official_vendor".to_string());
         }
+        Some((cand_url, cand_title, cand_domain))
+    } else {
+        None
+    };
 
+    let is_commercial = is_commercial_intent(
+        &intent.intent,
+        &intent.distribution,
+        has_price_bound,
+        &state.commerce_signals,
+        &q,
+        &state.exact_model_config,
+    );
+
+    // Keep total /search latency under 4s by capping post-fan-out enrichment to the
+    // remaining budget inside a 3700ms target and running deep+shopping in parallel.
+    let remaining_for_post_ms = 3700u64.saturating_sub(request_started.elapsed().as_millis() as u64);
+
+    let deep_fut = async {
+        let Some((deep_target_url, deep_target_title, deep_target_domain)) = deep_target_info else {
+            return None;
+        };
+        let deep_budget_ms = remaining_for_post_ms.min(1000);
+        if deep_budget_ms < 250 {
+            return Some(DeepResult {
+                result_type: "official_page".to_string(),
+                vendor_name: deep_target_domain,
+                page_title: deep_target_title,
+                page_url: deep_target_url,
+                direct_download_url: None,
+                file_name: None,
+                confidence: 0.88,
+            });
+        }
         let http_client_deep = state.http_client.clone();
-        let deep_target_url = cand_url.clone();
-        let deep_target_title = cand_title.clone();
-        let deep_target_domain = cand_domain.clone();
         let url_for_fetch = deep_target_url.clone();
-
         let fetch_deep = tokio::spawn(async move {
             let resp = match tokio::time::timeout(
-                Duration::from_millis(1500),
+                Duration::from_millis(deep_budget_ms),
                 http_client_deep.get(&url_for_fetch)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                     .send(),
@@ -20313,27 +20353,23 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 Ok(Ok(r)) => r,
                 _ => return None,
             };
-
-            let html = match tokio::time::timeout(Duration::from_millis(1000), resp.text()).await {
+            let html = match tokio::time::timeout(Duration::from_millis(500), resp.text()).await {
                 Ok(Ok(h)) => h,
                 _ => return None,
             };
-
             let download_exts = [".exe", ".msi", ".zip", ".dmg", ".pkg", ".iso", ".tar.gz", ".deb", ".rpm"];
             let mut direct_link: Option<String> = None;
-
             for chunk in html.split("href=") {
                 let chunk_clean = chunk.trim_start_matches(|c| c == '"' || c == '\'');
                 let end_idx = chunk_clean.find(['"', '\'', ' ', '>']).unwrap_or(chunk_clean.len().min(300));
                 let raw_url = &chunk_clean[..end_idx];
-
                 let lower_raw = raw_url.to_lowercase();
                 if download_exts.iter().any(|ext| lower_raw.contains(ext))
                     || lower_raw.contains("download.nvidia.com")
                     || lower_raw.contains("download.intel.com")
                     || lower_raw.contains("download.amd.com")
-                    || lower_raw.contains("driver_download") {
-
+                    || lower_raw.contains("driver_download")
+                {
                     let full_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
                         raw_url.to_string()
                     } else if raw_url.starts_with('/') {
@@ -20349,23 +20385,19 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     break;
                 }
             }
-
             direct_link
         });
-
-        let direct_download_url = match tokio::time::timeout(Duration::from_millis(1800), fetch_deep).await {
+        let direct_download_url = match tokio::time::timeout(Duration::from_millis(deep_budget_ms), fetch_deep).await {
             Ok(Ok(Some(link))) => Some(link),
             _ => None,
         };
-
         let file_name = direct_download_url.as_ref().and_then(|u| {
             reqwest::Url::parse(u).ok().and_then(|parsed| {
                 parsed.path_segments().and_then(|segs| segs.last().map(|s| s.to_string()))
             })
         });
-
         let has_direct = direct_download_url.is_some();
-        deep_result = Some(DeepResult {
+        Some(DeepResult {
             result_type: if has_direct { "direct_download".to_string() } else { "official_page".to_string() },
             vendor_name: deep_target_domain,
             page_title: deep_target_title,
@@ -20373,112 +20405,115 @@ let mut results = match tokio::task::spawn_blocking(move || {
             direct_download_url,
             file_name,
             confidence: if has_direct { 0.98 } else { 0.88 },
-        });
-    }
+        })
+    };
 
-    // ── Honest recall-gap signal ──
-    // (computed earlier, before pagination, over the full post-filter result set)
-
-    // ── MAIN-PATH commercial intent (ROADMAP item 7) ──
-    // When the resolved intent is commercial (transactional label / strong
-    // transactional distribution / a stated price bound — see `is_commercial_intent`),
-    // attach a `shopping` block to the SAME `/search` response so the user gets
-    // honest product facts + an affiliate-monetized strip without leaving the
-    // results page. STRICT no-manipulation: this block is built from a CLONE of
-    // the top-N ALREADY-RANKED results; `paginated_results` (the real web results)
-    // is NEVER read, mutated, reordered, or reselected here. We reuse the EXACT
-    // same honest post-rank enrichment passes already written for `GET /shopping`
-    // (`enrich_with_commerce` + `decorate_affiliate` + `build_offer_comparisons`),
-    // so the order-invariance guarantee holds: affiliate decoration runs strictly
-    // AFTER the order is fixed and cannot move a result. No external call, no
-    // keyword list — the commercial signal comes purely from in-process intent.
-    let is_commercial = is_commercial_intent(
-        &intent.intent,
-        &intent.distribution,
-        sc.price_lt.is_some() || sc.price_max.is_some() || sc.price_min.is_some() || sc.price_gt.is_some(),
-        &state.commerce_signals,
-        &q,
-        &state.exact_model_config,
-    );
-    let shopping_block: Option<serde_json::Value> = if is_commercial {
-        // The enrichment budget is derived from the time this request has ALREADY
-        // spent, not a flat 22s (see `commerce_wall_for_elapsed`). Without this the
-        // decoration pass could overrun the 30s TimeoutLayer on a slow upstream
-        // search and return HTTP 408 — losing the whole result set, not just the
-        // optional facts. `request_started` is captured at the top of this handler.
-        //
-        // LATENCY GUARD (2026-12-21): the derived wall alone is not enough on the
-        // /search path. Measured on the dev stack, merchant pages bot-block the
-        // fetch, so every concurrent worker burns its full timeout and the pass
-        // attaches ZERO facts — 2.0-3.0s of pure latency added to /search for a
-        // `shopping` block that is then suppressed anyway. The main path therefore
-        // caps the wall far below the transport-derived budget: the block is a
-        // progressive enhancement, and a fast-enough page still lands its facts.
+    let shopping_fut = async {
+        let shop_budget_ms = remaining_for_post_ms.min(1200);
+        if !is_commercial || shop_budget_ms < 250 {
+            return (None, std::collections::HashMap::<String, (String, Option<String>)>::new());
+        }
         let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
-            .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS));
-        // Clone the top COMMERCE_ENRICH_WINDOW ranked results into a JSON array we
-        // can enrich in place. The enrichment window is WIDER than the display cap
-        // (`COMMERCE_MAINPATH_TOP_N = 8`): commercial queries often have bot-checked
-        // merchant pages (Amazon/Walmart/Flipkart) in the top 8 with no structured
-        // markup, so enriching only 8 finds nothing and the strip is suppressed.
-        // A wider window (24) lets enrichment reach past those to pages that DO
-        // carry product facts. `serde_json::to_value` on `MergedResult` is lossless.
+            .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS))
+            .min(std::time::Duration::from_millis(shop_budget_ms));
         let mut shop_arr: Vec<serde_json::Value> = paginated_results
             .iter()
             .take(state.commerce_config.enrich_window)
             .filter_map(|r| serde_json::to_value(r).ok())
             .collect();
         if shop_arr.is_empty() {
-            None
-        } else {
-            let http_client = client.clone();
-            // Parallel enrichment (bounded concurrency) for the main /search path.
-            // Sequential enrichment of 8 product pages (~36s) exceeds the 30s
-            // TimeoutLayer budget. Parallel fetches complete in ~4.5s with a 22s
-            // wall cap, leaving 8s headroom. Order is byte-identical to the
-            // sequential variant (proven by the order-invariance regression test).
-            enrich_with_commerce_par(
-                &mut shop_arr,
-                move |url: String| {
-                    let c = http_client.clone();
-                    async move { fetch_page_html(&c, &url).await }
-                },
-                enrichment_wall,
-                state.commerce_config.enrich_window,
-            )
-            .await;
-            // Select only the fact-bearing candidates for display, in their
-            // EXISTING ranked order (strict subsequence — never promotes a
-            // lower-ranked result). Returns None when no candidate has facts,
-            // so the strip is omitted rather than shown empty.
-            let strip = select_shopping_strip(&shop_arr, state.commerce_config.mainpath_top_n);
-            match strip {
-                None => None,
-                Some(mut strip) => {
-                    // STRICT post-ranking affiliate decoration on the DISPLAY strip only
-                    // (never reorders — decoration is a pure post-ranking pass).
-                    // GATE: monetization is exact-model-only — broad category queries
-                    // must never receive affiliate links even on the /search shopping
-                    // block. `q_lower` is in scope from the handle_search entry.
-                    if is_exact_model_query(&q_lower, &state.exact_model_config) {
-                        decorate_affiliate(&mut strip, &state.affiliate_ctx);
+            return (None, std::collections::HashMap::new());
+        }
+        let http_client = client.clone();
+        enrich_with_commerce_par(
+            &mut shop_arr,
+            move |url: String| {
+                let c = http_client.clone();
+                async move { fetch_page_html(&c, &url).await }
+            },
+            enrichment_wall,
+            state.commerce_config.enrich_window,
+        )
+        .await;
+        // Extract verified commerce prices by URL so returned `results` carry them too.
+        let mut verified_prices: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
+        for item in &shop_arr {
+            if let (Some(u), Some(c_price)) = (
+                item.get("url").and_then(|v| v.as_str()),
+                item.pointer("/commerce/price").and_then(|v| v.as_f64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string()))),
+            ) {
+                let curr = item.pointer("/commerce/currency").and_then(|v| v.as_str()).map(|s| s.to_string());
+                verified_prices.insert(u.to_string(), (c_price, curr));
+            }
+        }
+        let strip = select_shopping_strip(&shop_arr, state.commerce_config.mainpath_top_n);
+        let block = match strip {
+            None => None,
+            Some(mut strip) => {
+                if is_exact_model_query(&q_lower, &state.exact_model_config) {
+                    decorate_affiliate(&mut strip, &state.affiliate_ctx);
+                }
+                let mut block = serde_json::json!({ "results": strip });
+                if let Some(arr_ref) = block.get("results").and_then(|v| v.as_array()) {
+                    let comparisons = build_offer_comparisons(arr_ref);
+                    if !comparisons.is_empty() {
+                        block["offer_comparisons"] =
+                            serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null);
                     }
-                    // Read-only multi-merchant offer comparison from the attached facts.
-                    let mut block = serde_json::json!({ "results": strip });
-                    if let Some(arr_ref) = block.get("results").and_then(|v| v.as_array()) {
-                        let comparisons = build_offer_comparisons(arr_ref);
-                        if !comparisons.is_empty() {
-                            block["offer_comparisons"] =
-                                serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null);
+                }
+                Some(block)
+            }
+        };
+        (block, verified_prices)
+    };
+
+    let (deep_result, (shopping_block, enriched_prices)) = tokio::join!(deep_fut, shopping_fut);
+
+    // Attach verified prices onto returned `paginated_results` (from commerce
+    // enrichment or explicit snippet detection) so `price_verified` always
+    // matches the actual `price` fields present on returned results.
+    if has_price_bound || is_commercial {
+        for r in paginated_results.iter_mut() {
+            if r.price.is_none() {
+                if let Some((p, curr)) = enriched_prices.get(&r.url) {
+                    r.price = Some(p.clone());
+                    if r.currency.is_none() {
+                        r.currency = curr.clone();
+                    }
+                } else if has_price_bound {
+                    if let Some(p_info) = r.get_price() {
+                        r.price = Some(format!("{}", p_info.amount));
+                        if r.currency.is_none() {
+                            r.currency = Some(p_info.currency);
                         }
                     }
-                    Some(block)
                 }
             }
         }
-    } else {
-        None
-    };
+    }
+    let verified_price_count = paginated_results.iter().filter(|r| r.price.is_some()).count();
+    if has_price_bound && verified_price_count == 0 {
+        let bound_label = if let Some(v) = sc.price_lt {
+            format!("price:<{}", v)
+        } else if let Some(v) = sc.price_gt {
+            format!("price:>{}", v)
+        } else if let (Some(lo), Some(hi)) = (sc.price_min, sc.price_max) {
+            format!("price:{}-{}", lo, hi)
+        } else if let Some(lo) = sc.price_min {
+            format!("price:{}..", lo)
+        } else if let Some(hi) = sc.price_max {
+            format!("price:..{}", hi)
+        } else {
+            "price".to_string()
+        };
+        let note = format!(
+            "{} — no returned result carried a detectable price, so no results could be narrowed",
+            bound_label
+        );
+        if !ignored.contains(&note) {
+            ignored.push(note);
+        }
+    }
     let response = UnifiedResponse {
         // The user's query exactly as typed. The corrected form (when one was
         // applied) is reported separately in `spell_corrected_query`.
@@ -20516,15 +20551,27 @@ let mut results = match tokio::task::spawn_blocking(move || {
         // transactional intent subtype AND a verified price bound (lt/gt, already merged
         // into structured_constraints from the P3 NL-price + spoken-number wiring).
         // Signal-driven: no query-specific strings, no allow/deny lists.
-        price_verified: if intent.intent == "transactional"
-            && (sc.price_lt.is_some() || sc.price_gt.is_some() || sc.price_min.is_some() || sc.price_max.is_some())
-        { Some(priced_result_count) } else { None },
+        price_verified: if has_price_bound { Some(verified_price_count) } else { None },
         recall_gap_terms,
         shopping: shopping_block,
         snapshot_id: Some(snapshot_id),
     };
 
-    // Cache for 5 minutes — but never cache empty results
+    // Cache full post-filter ranked list (independent of limit/offset) for 5 minutes
+    if !results.is_empty() {
+        if let Ok(mut full_val) = serde_json::to_value(&response) {
+            if let Some(obj) = full_val.as_object_mut() {
+                obj.insert("results".to_string(), serde_json::to_value(&results).unwrap_or_default());
+                obj.insert("_is_commercial".to_string(), serde_json::json!(is_commercial));
+                obj.insert("_has_price_bound".to_string(), serde_json::json!(has_price_bound));
+            }
+            if let Ok(full_json) = serde_json::to_string(&full_val) {
+                state.cache.put(full_cache_key, full_json, Duration::from_secs(300));
+            }
+        }
+    }
+
+    // Cache this page for 5 minutes — but never cache empty results
     let response_json = serde_json::to_string(&response).unwrap_or_default();
     if !response.results.is_empty() {
         state.cache.put(cache_key.clone(), response_json.clone(), Duration::from_secs(300));
@@ -22021,8 +22068,10 @@ async fn handle_search_fast(
         return (axum::http::StatusCode::OK, Json(value));
     }
 
-    // Query local index only — no network calls except to indexer
-    let indexer_url = format!("{}/search?q={}&limit={}", indexer_url(), q_encoded, limit);
+    // Query local index only — no network calls except to indexer.
+    // Over-fetch before the quality gate so filtering low-quality hits doesn't shortchange `limit`.
+    let fetch_limit = (limit * 2).max(20).min(100);
+    let indexer_url = format!("{}/search?q={}&limit={}", indexer_url(), q_encoded, fetch_limit);
     let results = match state.http_client.get(&indexer_url).send().await {
         Ok(resp) => {
             match read_json_bounded::<Vec<IndexerResult>>(resp).await {
@@ -22052,7 +22101,10 @@ async fn handle_search_fast(
         Err(_) => vec![]
     };
 
-    let mut results = results;
+    let mut results = {
+        let filtered: Vec<MergedResult> = results.iter().filter(|r| r.quality >= 0.45).cloned().collect();
+        if filtered.is_empty() { results } else { filtered }
+    };
     results.truncate(limit);
     let response = serde_json::json!({
         "source": "local",
