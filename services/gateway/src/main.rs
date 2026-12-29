@@ -8133,10 +8133,19 @@ fn geo_relevance_score(title: &str, content: &str, url: &str, geo: &geoloc::GeoL
     }
     if let Some(ref code) = geo.country_code {
         let code_lower = code.to_lowercase();
-        if url.to_lowercase().ends_with(&format!(".{}", code_lower))
-            || url.to_lowercase().contains(&format!("/{}", code_lower))
+        let host_lower = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+            .unwrap_or_default();
+        if host_lower.ends_with(&format!(".{}", code_lower))
+            || url.to_lowercase().contains(&format!("/{}/", code_lower))
         {
-            boost = boost.max(0.12);
+            boost = boost.max(0.15);
+        }
+        if code_lower == "in"
+            && (text.contains('₹') || text.contains(" inr") || text.contains("rs.") || text.contains("rs "))
+        {
+            boost = boost.max(0.15);
         }
     }
 
@@ -14946,6 +14955,7 @@ async fn main() {
         .route("/images", get(handle_images))
         .route("/videos", get(handle_videos))
         .route("/news", get(handle_news))
+        .route("/shopping", get(handle_shopping))
         .route("/spellcheck", get(handle_spellcheck))
         .route("/analyze", get(handle_analyze))
         .route("/inspect", get(handle_inspect))
@@ -14956,7 +14966,6 @@ async fn main() {
         .merge(
             Router::new()
                 .route("/commerce/extract", post(handle_commerce_extract))
-                .route("/shopping", get(handle_shopping))
                 .route("/goals", get(goals::handle_list_goals).post(goals::handle_create_goal))
                 .route("/goals/quick", post(goals::handle_quick_roadmap))
                 .route("/goals/:goal_id", get(goals::handle_get_goal))
@@ -20151,6 +20160,25 @@ let mut results = match tokio::task::spawn_blocking(move || {
             .collect::<Vec<_>>()
             .join(" ");
         r.content = clean::clean_result_content(&sanitize_text_content(&r.content), &r.title);
+    }
+
+    // Prune weak/floor tail junk when a strong on-topic cluster exists (>= 3
+    // results with score >= 0.25). Keeps sparse queries untouched while dropping
+    // unrelated 0.05-floor / weak-match-capped local noise from the bottom of
+    // strong SERPs (e.g. off-topic pages trailing behind 5 strong product hits).
+    {
+        let strong_count = results.iter().filter(|r| r.score >= 0.25).count();
+        if strong_count >= 3 {
+            let before_prune = results.len();
+            results.retain(|r| r.score > 0.055);
+            let pruned = before_prune - results.len();
+            if pruned > 0 {
+                tracing::info!(
+                    "TAIL-JUNK PRUNE: dropped {} weak/floor result(s) (<= 0.055) below {} strong result(s)",
+                    pruned, strong_count
+                );
+            }
+        }
     }
 
     // Drop results that became empty / fetch-error / boilerplate-only after cleaning.
