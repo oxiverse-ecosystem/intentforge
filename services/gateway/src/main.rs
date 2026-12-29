@@ -16885,7 +16885,7 @@ async fn handle_search(
         q.clone()
     };
     let indexer_q_encoded = urlencoding::encode(&indexer_q);
-    let indexer_query_raw = format!("{}/search?q={}", indexer_url(), indexer_q_encoded);
+    let indexer_query_raw = format!("{}/search?q={}&limit=15", indexer_url(), indexer_q_encoded);
 
     let client_ref = &client;
     let circuit_ref = &state.circuit;
@@ -17991,7 +17991,7 @@ async fn handle_search(
         };
         let indexer_q_encoded = urlencoding::encode(&indexer_q);
         let indexer_url_vec = format!(
-            "{}/search?q={}&vector={}",
+            "{}/search?q={}&vector={}&limit=15",
             indexer_url(),
             indexer_q_encoded,
             urlencoding::encode(&vec_str)
@@ -20204,7 +20204,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // strong SERPs (e.g. off-topic pages trailing behind 5 strong product hits).
     {
         let strong_count = results.iter().filter(|r| r.score >= 0.25).count();
-        if strong_count >= 3 {
+        if results.len() > 10 && strong_count >= 3 {
             let before_prune = results.len();
             results.retain(|r| r.score > 0.055);
             let pruned = before_prune - results.len();
@@ -20633,7 +20633,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
             .iter()
             .take(state.commerce_config.enrich_window)
             .any(|r| r.commerce.is_some());
-        if !is_commercial || shop_budget_ms < 500 || has_preindexed_commerce {
+        if !is_commercial || shop_budget_ms < 1500 || has_preindexed_commerce {
             return (None, std::collections::HashMap::<String, (String, Option<String>)>::new());
         }
         let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
