@@ -5872,6 +5872,20 @@ fn is_reserved_placeholder_url(url: &str) -> bool {
     })
 }
 
+/// Parse an optional boolean feature flag (`"0"|"false"|"no"|"off"` -> false,
+/// `"1"|"true"|"yes"|"on"` -> true, unset -> `default`).
+fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref v) if matches!(v.as_str(), "0" | "false" | "no" | "off") => false,
+        Some(ref v) if matches!(v.as_str(), "1" | "true" | "yes" | "on") => true,
+        _ => default,
+    }
+}
+
+fn affiliate_enabled_from_env() -> bool {
+    parse_bool_flag(std::env::var("INTENTFORGE_AFFILIATE_ENABLED").ok().as_deref(), true)
+}
+
 impl AffiliateCtx {
     /// Load networks from the data files. An empty/missing file is NOT fatal: the
     /// engine simply has no networks and every result degrades to `affiliate:
@@ -5883,6 +5897,14 @@ impl AffiliateCtx {
     ///   2. `affiliate_programs.json` — per-merchant programs with host_suffix matching
     ///   3. `networks.json`          — network metadata (disclosure labels, subid policy)
     fn load() -> Self {
+        if !affiliate_enabled_from_env() {
+            tracing::info!("Affiliate decoration disabled via INTENTFORGE_AFFILIATE_ENABLED");
+            return Self {
+                networks: Vec::new(),
+                programs: Vec::new(),
+                network_meta: Vec::new(),
+            };
+        }
         let mut networks: Vec<AffiliateNetwork> = Vec::new();
         let mut programs: Vec<AffiliateNetwork> = Vec::new();
         let mut network_meta: Vec<AffiliateNetworkMeta> = Vec::new();
@@ -22564,6 +22586,17 @@ mod constraint_fix_tests {
             extract_precise_date_from_text("Best Budget Laptop for 2026"),
             None
         );
+    }
+
+    #[test]
+    fn affiliate_disable_flag_parses_false_values() {
+        assert!(parse_bool_flag(None, true));
+        assert!(parse_bool_flag(Some("1"), true));
+        assert!(parse_bool_flag(Some("true"), true));
+        assert!(!parse_bool_flag(Some("0"), true));
+        assert!(!parse_bool_flag(Some("false"), true));
+        assert!(!parse_bool_flag(Some("off"), true));
+        assert!(!parse_bool_flag(Some("NO"), true));
     }
 
     #[test]

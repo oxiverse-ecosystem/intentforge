@@ -365,10 +365,13 @@ services:
       - INVIDIOUS_URL=http://invidious:3000
       - CRAWLER_URL=http://crawler:5001
       - INDEXER_URL=http://indexer:6000
+      # Master switch for affiliate link decoration (0/false/off disables all
+      # affiliate blocks across /search and /shopping).
+      - INTENTFORGE_AFFILIATE_ENABLED=0
       # Affiliate network keys (ROADMAP item 3). Absent => /shopping degrades to
       # `affiliate: null` (graceful). Set a value here only to exercise the path
       # locally; NEVER commit real keys. Production keys come from the runtime env.
-      - SOVRN_COMMERCE_KEY=dummy-test-key-do-not-use
+      # - SOVRN_COMMERCE_KEY=dummy-test-key-do-not-use
       # Supabase goal persistence in dev — mirrors production behaviour.
       # (Briefly in_memory on 2026-12-08 while the hosted project's DNS was
       # NXDOMAIN; project restored same day, schema intact, back to supabase.)
