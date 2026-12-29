@@ -147,7 +147,7 @@ engines:
     # onion fetch could never actually be used. Measured warm latency is
     # 1.35-2.7s (p50), with cold-circuit outliers to ~6.4s; 5s admits the warm
     # path and the occasional slow one while bounding the tail.
-    timeout: 5.0
+    timeout: 3.5
     categories: general
     network: default  # use the default network's SOCKS5 proxy for .onion
 

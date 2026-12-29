@@ -97,23 +97,23 @@ engines:
 
   - name: brave
     disabled: false
-    timeout: 2.5
+    timeout: 2.0
 
   - name: startpage
     engine: startpage
     shortcut: spg
     disabled: false
-    timeout: 2.5
+    timeout: 2.0
 
   - name: wikipedia
     disabled: false
-    timeout: 2.5
+    timeout: 2.0
 
   - name: mojeek
     engine: mojeek
     shortcut: mjk
-    disabled: false
-    timeout: 2.5
+    disabled: true    # PROBE 2026-12-29: 0 results on VPN exit
+    timeout: 2.0
 
   - name: yandex
     disabled: true   # DISABLED: blocked through non-Russian VPN IPs, always times out
@@ -122,7 +122,7 @@ engines:
   # ── New engines (via VPN) ──
   - name: duckduckgo
     disabled: false
-    timeout: 2.5
+    timeout: 2.0
 
   - name: qwant
     engine: qwant
@@ -133,14 +133,14 @@ engines:
   - name: seznam
     engine: seznam
     shortcut: szn
-    disabled: false
-    timeout: 2.5
+    disabled: true    # PROBE 2026-12-29: timed out (2.7s, 0 results) on VPN exit
+    timeout: 2.0
 
   - name: yahoo
     engine: yahoo
     shortcut: yho
-    disabled: false
-    timeout: 2.5
+    disabled: true    # PROBE 2026-12-29: timed out (5.4s, 0 results) on VPN exit
+    timeout: 2.0
 
   - name: presearch
     disabled: true    # DISABLED: getting 403 rate-limited (suspended 300s), causes cascading timeouts
@@ -148,7 +148,7 @@ engines:
 
   - name: marginalia
     disabled: false
-    timeout: 2.5
+    timeout: 2.0
 
   # ── Academic engines (via VPN) ──
   - name: arxiv

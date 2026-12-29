@@ -19986,7 +19986,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // results with positive type evidence; if none match, fail open to the
     // pre-filter set and disclose it (a non-empty page must never become empty).
     let requested_types = intent.structured_constraints.file_types.clone();
-    if !requested_types.is_empty() {
+    if !requested_types.is_empty() && !pre_hard.is_empty() {
         let (kept, fail_open) = apply_filetype_policy(results.clone(), &requested_types, |r| {
             filetype_evidence(&requested_types, &r.url, &r.title, &r.content)
         });
