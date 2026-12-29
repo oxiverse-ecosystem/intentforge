@@ -5652,7 +5652,8 @@ async fn handle_shopping(
             // A zero wall is safe with no special case: the wave loop starts no
             // fetch, facts already copied from the shopping block stay attached,
             // and everything else keeps its honest null provenance.
-            let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed());
+            let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed())
+                .min(std::time::Duration::from_millis(1500));
             enrich_with_commerce_par(
                 arr,
                 move |url: String| {
@@ -8142,8 +8143,17 @@ fn geo_relevance_score(title: &str, content: &str, url: &str, geo: &geoloc::GeoL
         {
             boost = boost.max(0.15);
         }
+        const IN_RETAIL_HOSTS: &[&str] = &[
+            "flipkart.com", "myntra.com", "nykaa.com", "meesho.com",
+            "croma.com", "tatacliq.com", "jiomart.com", "snapdeal.com",
+            "ajio.com", "bigbasket.com", "vijaysales.com",
+        ];
         if code_lower == "in"
-            && (text.contains('₹') || text.contains(" inr") || text.contains("rs.") || text.contains("rs "))
+            && (text.contains('₹')
+                || text.contains(" inr")
+                || text.contains("rs.")
+                || text.contains("rs ")
+                || IN_RETAIL_HOSTS.iter().any(|h| host_lower == *h || host_lower.ends_with(&format!(".{}", h))))
         {
             boost = boost.max(0.15);
         }
@@ -17225,11 +17235,11 @@ async fn handle_search(
         );
         let s_client = client.clone();
         let task = tokio::spawn(async move {
-            let resp = match tokio::time::timeout(Duration::from_millis(1200), s_client.get(&shop_url).send()).await {
+            let resp = match tokio::time::timeout(Duration::from_millis(600), s_client.get(&shop_url).send()).await {
                 Ok(Ok(r)) => r,
                 _ => return Ok::<SearxResponse, anyhow::Error>(SearxResponse { results: vec![], unresponsive_engines: vec![] }),
             };
-            let raw = match tokio::time::timeout(Duration::from_millis(1200), resp.text()).await {
+            let raw = match tokio::time::timeout(Duration::from_millis(600), resp.text()).await {
                 Ok(Ok(t)) => t,
                 _ => return Ok::<SearxResponse, anyhow::Error>(SearxResponse { results: vec![], unresponsive_engines: vec![] }),
             };
@@ -17239,7 +17249,7 @@ async fn handle_search(
                 Err(e) => { tracing::warn!("SearXNG shopping fan-out parse error: {}", e); Ok(SearxResponse { results: vec![], unresponsive_engines: vec![] }) }
             }
         });
-        match tokio::time::timeout(Duration::from_millis(1500), task).await {
+        match tokio::time::timeout(Duration::from_millis(800), task).await {
             Ok(Ok(v)) => v,
             Ok(Err(_)) => { tracing::warn!("SearXNG shopping task error"); Ok(SearxResponse { results: vec![], unresponsive_engines: vec![] }) }
             Err(_) => { tracing::warn!("SearXNG shopping task timed out (budget)"); Ok(SearxResponse { results: vec![], unresponsive_engines: vec![] }) }
