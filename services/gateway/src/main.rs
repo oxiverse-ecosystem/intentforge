@@ -686,6 +686,8 @@ struct IndexerResult {
     price: Option<f64>,
     #[serde(default)]
     currency: Option<String>,
+    #[serde(default)]
+    timestamp: Option<u64>,
 }
 
 fn default_indexer_quality() -> f32 { 1.0 }
@@ -10953,6 +10955,36 @@ fn merge_local_and_web(
     // 1. Add local results first (they have richer content)
     for r in local {
         let norm = normalize(&r.url);
+        let indexed_price = r.price.filter(|&p| p > 0.0 && p.is_finite());
+        let (commerce, commerce_provenance) = if let Some(p) = indexed_price {
+            let host = url_host(&r.url);
+            let prov_url = Some(r.url.clone());
+            let src = Some("indexed_schema".to_string());
+            let obs = r.timestamp;
+            let facts = OfferFacts {
+                price: Some(p),
+                currency: r.currency.clone(),
+                name: Some(r.title.clone()),
+                merchant: if host.is_empty() { None } else { Some(host) },
+                ..Default::default()
+            };
+            (
+                Some(CommerceBlock {
+                    url: prov_url.clone(),
+                    observed_at: obs,
+                    source: src.clone(),
+                    data: Some(facts),
+                }),
+                Some(CommerceBlock {
+                    url: prov_url,
+                    observed_at: obs,
+                    source: src,
+                    data: None,
+                }),
+            )
+        } else {
+            (None, None)
+        };
         let entry = MergedResult {
             url: r.url,
             title: r.title,
@@ -10962,13 +10994,13 @@ fn merge_local_and_web(
             sources: vec!["local".to_string()],
             is_local: true,
             published_date: None,
-            price: r.price.map(|p| p.to_string()),
+            price: indexed_price.map(|p| p.to_string()),
             currency: r.currency,
             quality: r.quality,
             post_cal_cap: None,
             engine_trust_mult: 1.0,
-            commerce: None,
-            commerce_provenance: None,
+            commerce,
+            commerce_provenance,
         };
         url_to_idx.insert(norm, merged.len());
         merged.push(entry);
