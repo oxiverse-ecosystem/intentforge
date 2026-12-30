@@ -528,10 +528,10 @@ fn shipped_affiliate_programs_have_valid_host_suffixes() {
                 "program {:?} has empty host_suffix",
                 prog.id
             );
-            // Should end with "." for label-boundary matching
+            // Should end with "." (brand wildcard like "ebay.") or contain "." (domain like "amazon.in")
             assert!(
-                suffix.ends_with('.'),
-                "program {:?} host_suffix should end with '.' for label-boundary matching, got: {}",
+                suffix.ends_with('.') || suffix.contains('.'),
+                "program {:?} host_suffix should end with '.' or be a domain containing '.', got: {}",
                 prog.id,
                 suffix
             );
