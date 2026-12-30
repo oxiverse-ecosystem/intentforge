@@ -6214,17 +6214,10 @@ impl AffiliateCtx {
         if !n.enabled {
             return false;
         }
-        let has_key = n
-            .key_env
+        n.key_env
             .as_ref()
             .map(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
-            .unwrap_or(false);
-        if !has_key {
-            return false;
-        }
-        n.param_env
-            .values()
-            .all(|env_k| std::env::var(env_k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Names (ids only, never values) of enabled networks whose key env var
