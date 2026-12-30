@@ -55,8 +55,8 @@
       "enabled": true,
       "priority": 75,
       "network": "vCommission",
-      "template": "https://vcstrk.com/click?aff_id={key}&offer_id={param:offer_id}&url={url}",
-      "params": { "subid": "{subid}" },
+      "template": "https://track.vcommission.com/click?campaign_id={param:offer_id}&pub_id={key}&url={url}",
+      "params": { "p1": "{subid}" },
       "key_env": "VCOMMISSION_AFF_ID",
       "param_env": { "offer_id": "VCOMMISSION_OFFER_ID" }
     },
