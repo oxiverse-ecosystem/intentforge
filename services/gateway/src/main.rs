@@ -18073,10 +18073,14 @@ async fn handle_search(
     let disambiguated_q = disambiguate_engine_query(&q, &intent.intent, &intent.expanded_queries);
     let expanded_queries = if intent.expanded_queries.len() > 1 {
         let mut eq = intent.expanded_queries.clone();
+        let has_sc_price = intent.structured_constraints.price_lt.is_some()
+            || intent.structured_constraints.price_gt.is_some()
+            || intent.structured_constraints.price_min.is_some()
+            || intent.structured_constraints.price_max.is_some();
         let is_comm_exp = is_commercial_intent(
             &intent.intent,
             &intent.distribution,
-            has_price_bound,
+            has_sc_price,
             &state.commerce_signals,
             &q,
             &state.exact_model_config,
