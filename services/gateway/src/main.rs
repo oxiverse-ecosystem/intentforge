@@ -5845,10 +5845,11 @@ async fn handle_shopping(
                 }
                 None => (Vec::new(), None),
             };
-            if !comparisons.is_empty() {
-                value["offer_comparisons"] =
-                    serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null);
-            }
+            value["offer_comparisons"] = if comparisons.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null)
+            };
             if let Some(mut strip) = fallback_strip {
                 decorate_affiliate(&mut strip, &state.affiliate_ctx);
                 let mut block = serde_json::json!({ "results": strip });
@@ -6522,29 +6523,21 @@ fn is_non_merchant_url(url: &str, title: &str) -> bool {
     is_editorial_or_review_page(url, title)
 }
 
-/// Decorate `/search` and `/search/fast` results with affiliate links:
-/// - When `is_commercial` is true, decorate every eligible store result.
-/// - Even when the query is classified informational (e.g. `ajio jeans`,
-///   `myntra kurta`, `wireless earbuds`, `nike running shoes`), still decorate
-///   results that match a configured per-merchant program or carry `commerce`
-///   product data, while leaving non-store pages untouched.
+/// Decorate `/search` and `/search/fast` results with affiliate links
+/// regardless of query intent: every eligible store result receives an
+/// `affiliate` object, and any non-store / undecorated result explicitly
+/// carries `"affiliate": null` so the JSON contract is uniform.
 fn decorate_search_results(
     results: &mut [serde_json::Value],
-    is_commercial: bool,
+    _is_commercial: bool,
     ctx: &AffiliateCtx,
 ) {
-    if is_commercial {
-        decorate_affiliate(results, ctx);
-        return;
-    }
+    decorate_affiliate(results, ctx);
     for r in results.iter_mut() {
-        let Some(url) = r.get("url").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let has_program = ctx.match_program(url).is_some();
-        let has_commerce = r.get("commerce").is_some();
-        if has_program || has_commerce {
-            decorate_affiliate(std::slice::from_mut(r), ctx);
+        if let Some(obj) = r.as_object_mut() {
+            if !obj.contains_key("affiliate") {
+                obj.insert("affiliate".to_string(), serde_json::Value::Null);
+            }
         }
     }
 }
@@ -21026,10 +21019,11 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 let mut block = serde_json::json!({ "results": strip });
                 if let Some(arr_ref) = block.get("results").and_then(|v| v.as_array()) {
                     let comparisons = build_offer_comparisons(arr_ref);
-                    if !comparisons.is_empty() {
-                        block["offer_comparisons"] =
-                            serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null);
-                    }
+                    block["offer_comparisons"] = if comparisons.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null)
+                    };
                 }
                 Some(block)
             }
