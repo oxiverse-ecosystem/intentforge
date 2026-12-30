@@ -5683,6 +5683,49 @@ fn select_shopping_strip(
     }
 }
 
+fn select_shopping_strip_for_geo(
+    enriched: &[serde_json::Value],
+    limit: usize,
+    geo_country: Option<&str>,
+) -> Option<Vec<serde_json::Value>> {
+    let is_india = geo_country
+        .map(|c| c.eq_ignore_ascii_case("in"))
+        .unwrap_or(false);
+    if !is_india {
+        return select_shopping_strip(enriched, limit);
+    }
+    let filtered: Vec<serde_json::Value> = enriched
+        .iter()
+        .filter(|r| {
+            let Some(commerce) = r.get("commerce") else {
+                return false;
+            };
+            let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let host = url_host(url);
+            let currency = commerce
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_uppercase();
+            if host.ends_with(".pk") || currency == "PKR" {
+                return false;
+            }
+            let is_local = r.get("is_local").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_local && !currency.is_empty() && currency != "INR" {
+                return false;
+            }
+            true
+        })
+        .take(limit)
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
 /// GET /shopping — the user-facing commerce search endpoint (ROADMAP item 2).
 ///
 /// DESIGN CONTRACT: this endpoint MUST reuse the EXACT same ranking pipeline as
@@ -5790,8 +5833,9 @@ async fn handle_shopping(
                     let needs_strip = value
                         .get("shopping")
                         .map_or(true, |v| v.is_null() || v.get("results").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()));
+                    let geo_cc = value.pointer("/geo_location/country_code").and_then(|v| v.as_str());
                     let strip = if needs_strip {
-                        select_shopping_strip(arr_ref, state.commerce_config.mainpath_top_n)
+                        select_shopping_strip_for_geo(arr_ref, state.commerce_config.mainpath_top_n, geo_cc)
                     } else {
                         None
                     };
@@ -8327,12 +8371,12 @@ fn geo_relevance_score(title: &str, content: &str, url: &str, geo: &geoloc::GeoL
         if host_lower.ends_with(&format!(".{}", code_lower))
             || url.to_lowercase().contains(&format!("/{}/", code_lower))
         {
-            boost = boost.max(0.15);
+            boost = boost.max(if code_lower == "in" { 0.35 } else { 0.15 });
         }
         if code_lower == "in"
             && (text.contains('₹') || text.contains(" inr") || text.contains("rs.") || text.contains("rs "))
         {
-            boost = boost.max(0.15);
+            boost = boost.max(0.35);
         }
     }
 
@@ -16141,7 +16185,8 @@ fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f
     // alphabetic run (e.g. "randomgibberish1234567890") is NOT — it's gibberish
     // with digits and must not legitimize the query. 12 chars covers every
     // real product/model identifier while excluding padded garbage.
-    let has_technical_token = words.iter().any(|w| {
+    let raw_tokens: Vec<&str> = q.split_whitespace().collect();
+    let has_technical_token = raw_tokens.iter().any(|w| {
         (w.chars().any(|c| c.is_numeric()) && w.len() <= 12)
             || (w.chars().any(|c| c.is_uppercase()) && w.chars().any(|c| c.is_lowercase()))
             || w.contains('_') || w.contains('-') || w.contains('.')
@@ -16175,7 +16220,7 @@ fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f
         ("junk".to_string(), valid_ratio)
     } else if mixed_kb_and_garbage {
         ("junk".to_string(), valid_ratio)
-    } else if valid_ratio < 0.5 && !has_european_word && !has_technical_token {
+    } else if valid_ratio < 0.5 && !has_european_word && !has_technical_token && !(all_pronounceable && words.len() >= 2) {
         ("low".to_string(), valid_ratio)
     } else {
         ("".to_string(), valid_ratio)
@@ -18028,6 +18073,29 @@ async fn handle_search(
     let disambiguated_q = disambiguate_engine_query(&q, &intent.intent, &intent.expanded_queries);
     let expanded_queries = if intent.expanded_queries.len() > 1 {
         let mut eq = intent.expanded_queries.clone();
+        let is_comm_exp = is_commercial_intent(
+            &intent.intent,
+            &intent.distribution,
+            has_price_bound,
+            &state.commerce_signals,
+            &q,
+            &state.exact_model_config,
+        );
+        if is_comm_exp {
+            eq.retain(|e| {
+                let el = e.to_lowercase();
+                !el.ends_with(" explained")
+                    && !el.ends_with(" overview")
+                    && !el.starts_with("what is ")
+                    && !el.ends_with(" for beginners")
+                    && !el.ends_with(" examples")
+                    && !el.starts_with("learn ")
+                    && !el.ends_with(" best resources")
+            });
+            if eq.is_empty() {
+                eq.push(q.clone());
+            }
+        }
         if disambiguated_q != q {
             eq.insert(0, disambiguated_q);
         }
@@ -20908,7 +20976,8 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 verified_prices.insert(u.to_string(), (c_price, curr));
             }
         }
-        let strip = select_shopping_strip(&shop_arr, state.commerce_config.mainpath_top_n);
+        let geo_cc = geo_location.as_ref().and_then(|g| g.country_code.as_deref());
+        let strip = select_shopping_strip_for_geo(&shop_arr, state.commerce_config.mainpath_top_n, geo_cc);
         let block = match strip {
             None => None,
             Some(mut strip) => {
@@ -20942,7 +21011,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     if r.currency.is_none() {
                         r.currency = curr.clone();
                     }
-                } else if has_price_bound && !is_editorial_or_review_page(&r.url, &r.title) {
+                } else if has_price_bound && !is_non_merchant_url(&r.url, &r.title) {
                     if let Some(p_info) = r.get_price() {
                         r.price = Some(format!("{}", p_info.amount));
                         if r.currency.is_none() {
