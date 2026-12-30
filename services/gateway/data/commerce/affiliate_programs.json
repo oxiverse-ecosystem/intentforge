@@ -121,13 +121,13 @@
       "kind": "wrap",
       "enabled": true,
       "priority": 100,
-      "template": "https://sovrn.co?key={key}&u={url}",
+      "template": "https://redirect.viglink.com?key={key}&u={url}",
       "params": {
         "cuid": "{subid}"
       },
       "key_env": "SOVRN_COMMERCE_KEY",
       "param_env": {},
-      "bid_floor": "0.10",
+      "bid_floor": null,
       "fallback_url": null,
       "bid_check_url": "https://api.viglink.com/api/bid?key={key}&out={url}",
       "disclosed": true
