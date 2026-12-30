@@ -449,10 +449,27 @@ fn bound_to_usd(bound: Option<f32>, currency: Option<&str>) -> Option<f32> {
 }
 
 fn normalize_currency_str(s: &str) -> String {
-    let lower = s.trim().to_lowercase();
-    if lower.contains('$') || lower.contains("usd") || lower.contains("dollar") {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.contains("pkr") || trimmed.contains('\u{20a8}') {
+        "PKR".to_string()
+    } else if lower.contains("sgd") || lower.contains("s$") {
+        "SGD".to_string()
+    } else if lower.contains("aed") {
+        "AED".to_string()
+    } else if lower.contains("myr") {
+        "MYR".to_string()
+    } else if lower.contains("bdt") {
+        "BDT".to_string()
+    } else if lower.contains("lkr") {
+        "LKR".to_string()
+    } else if lower.contains("npr") {
+        "NPR".to_string()
+    } else if lower.contains('$') || lower.contains("usd") || lower.contains("dollar") {
         if lower.contains("can") || lower.contains("cad") { "CAD".to_string() }
         else if lower.contains("au") || lower.contains("aud") { "AUD".to_string() }
+        else if lower.contains("nz") || lower.contains("nzd") { "NZD".to_string() }
+        else if lower.contains("hk") || lower.contains("hkd") { "HKD".to_string() }
         else { "USD".to_string() }
     } else if lower.contains('€') || lower.contains("eur") || lower.contains("euro") {
         "EUR".to_string()
@@ -462,6 +479,8 @@ fn normalize_currency_str(s: &str) -> String {
         "INR".to_string()
     } else if lower.contains('¥') || lower.contains("jpy") || lower.contains("yen") {
         "JPY".to_string()
+    } else if trimmed.len() == 3 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        trimmed.to_ascii_uppercase()
     } else {
         "USD".to_string()
     }
@@ -3399,7 +3418,7 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
     static RE_RANGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re_range = RE_RANGE.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i)(?:us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|rs\.?\s?|inr|eur|gbp|usd)?\s*{}\s*(?:-|to)\s*(?:us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|rs\.?\s?|inr|eur|gbp|usd)?\s*{}",
+            r"(?i)(?:us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}\s*(?:-|to)\s*(?:us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}",
             amount_pat, amount_pat
         ))
         .unwrap()
@@ -3418,7 +3437,7 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
     static RE1: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re1 = RE1.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i)(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|rs\.?\s?|inr|eur|gbp|usd)\s*{}",
+            r"(?i)(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)\s*{}",
             amount_pat
         ))
         .unwrap()
@@ -3432,11 +3451,11 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
         }
     }
 
-    // 3. Amount followed by a currency word: 100 dollars, 200 euros, 999 rupees, 2000 rs
+    // 3. Amount followed by a currency word: 100 dollars, 200 euros, 999 rupees, 2000 rs, 2000 ₨
     static RE2: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re2 = RE2.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i){}\s*(us\s?dollars?|dollars?|euros?|pounds?|gbp|usd|inr|rupees?|\brs\.?\b)",
+            r"(?i){}\s*(us\s?dollars?|dollars?|euros?|pounds?|gbp|usd|pkr|inr|rupees?|₨|\brs\.?\b)",
             amount_pat
         ))
         .unwrap()
@@ -3454,7 +3473,7 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
     static RE3: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re3 = RE3.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i)(?:price|cost|starting\s+at|from\s+price|for\s+only)\s*:?\s*(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|rs\.?\s?|inr|eur|gbp|usd)?\s*{}",
+            r"(?i)(?:price|cost|starting\s+at|from\s+price|for\s+only)\s*:?\s*(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}",
             amount_pat
         ))
         .unwrap()
@@ -3570,7 +3589,7 @@ fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
     static PRICE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let price_re = PRICE_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(?:class\s*=\s*["'][^"']*(?:a-price|price|product-price|sale-price|offer-price|current-price|selling-price|deal-price)[^"']*["']|data-(?:price|amount|sale-price))\s*(?:[^>]*>\s*|\s*=\s*["'])\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|Rs\.?|INR|USD|EUR|GBP)?\s*([\d,]+\.?\d*)"#
+            r#"(?i)(?:class\s*=\s*["'][^"']*(?:a-price|price|product-price|sale-price|offer-price|current-price|selling-price|deal-price)[^"']*["']|data-(?:price|amount|sale-price))\s*(?:[^>]*>\s*|\s*=\s*["'])\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|₨|Rs\.?|PKR|INR|USD|EUR|GBP)?\s*([\d,]+\.?\d*)"#
         ).unwrap()
     });
     if let Some(caps) = price_re.captures(html) {
@@ -3628,7 +3647,7 @@ fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
     static PRICE_TEXT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let price_text_re = PRICE_TEXT_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)<[^>]*(?:class|data-(?:price|amount|sale))\s*=\s*["'][^"'\n]*(?:price|amount|sale|offer|current|selling|deal)[^"'\n]*["'][^>]*>\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|Rs\.?|INR|USD|EUR|GBP)\s*([\d,]+\.?\d*)\s*(?:</[^>]*>\s*)?</[^>]*>"#
+            r#"(?i)<[^>]*(?:class|data-(?:price|amount|sale))\s*=\s*["'][^"'\n]*(?:price|amount|sale|offer|current|selling|deal)[^"'\n]*["'][^>]*>\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|₨|Rs\.?|PKR|INR|USD|EUR|GBP)\s*([\d,]+\.?\d*)\s*(?:</[^>]*>\s*)?</[^>]*>"#
         ).unwrap()
     });
     if let Some(caps) = price_text_re.captures(html) {
@@ -5000,6 +5019,30 @@ fn commerce_fetch_budget(
 /// production passes `fetch_page_html`, but the unit tests pass a fake that returns
 /// in-repo fixtures — exercising the REAL `extract_commerce_offer` path with zero
 /// network.
+/// True when a URL + title is an editorial review, roundup, or "best X" listicle
+/// rather than an actual merchant product listing. Prevents editorial article
+/// prices (e.g. a CNET/NBC review mentioning one reviewed item at $328/$199) from
+/// masquerading as verified merchant product cards.
+fn is_editorial_or_review_page(url: &str, title: &str) -> bool {
+    let url_l = url.to_lowercase();
+    let title_l = title.to_lowercase();
+    let editorial_url_seg = [
+        "/review/", "/reviews/", "/best-", "/buying-guide/", "/roundup/",
+        "/select/shopping/", "/news/", "/story/", "/stories/", "/article/",
+    ]
+    .iter()
+    .any(|seg| url_l.contains(seg));
+    if editorial_url_seg {
+        return true;
+    }
+    let editorial_title = title_l.contains("tested and reviewed")
+        || title_l.contains("buying guide")
+        || title_l.contains("we tested")
+        || ((title_l.starts_with("best ") || title_l.contains("the best ") || title_l.contains("10 best ") || title_l.contains("6 best "))
+            && (title_l.contains("202") || title_l.contains("review")));
+    editorial_title
+}
+
 async fn enrich_with_commerce<F, Fut>(
     results: &mut [serde_json::Value],
     mut fetch: F,
@@ -5016,8 +5059,21 @@ async fn enrich_with_commerce<F, Fut>(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let title = r
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if r.get("commerce").is_some() {
             continue; // already enriched by an earlier step
+        }
+        if is_editorial_or_review_page(&url, title) {
+            r["commerce_provenance"] = serde_json::json!({
+                "url": url,
+                "observed_at": now_unix(),
+                "source": null,
+                "data": null,
+            });
+            continue;
         }
         let mut attached = false;
         match fetch(url.clone()).await {
@@ -5233,9 +5289,12 @@ async fn enrich_with_commerce_par<F, Fut>(
         .iter()
         .enumerate()
         .filter(|(_, r)| {
+            let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
             r.is_object()
-                && !r.get("url").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+                && !url.is_empty()
                 && r.get("commerce").is_none()
+                && !is_editorial_or_review_page(url, title)
         })
         .map(|(idx, _)| idx)
         .take(enrich_window)
@@ -5681,12 +5740,35 @@ async fn handle_shopping(
             }
             // ROADMAP item 5: read-only multi-merchant offer comparison built from the
             // already-attached `commerce` blocks. Never reorders/reselects results.
-            if let Some(arr_ref) = value.get("results").and_then(|v| v.as_array()) {
-                let comparisons = build_offer_comparisons(arr_ref);
-                if !comparisons.is_empty() {
-                    value["offer_comparisons"] =
-                        serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null);
+            let (comparisons, fallback_strip) = match value.get("results").and_then(|v| v.as_array()) {
+                Some(arr_ref) => {
+                    let comps = build_offer_comparisons(arr_ref);
+                    let needs_strip = value
+                        .get("shopping")
+                        .map_or(true, |v| v.is_null() || v.get("results").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()));
+                    let strip = if needs_strip {
+                        select_shopping_strip(arr_ref, state.commerce_config.mainpath_top_n)
+                    } else {
+                        None
+                    };
+                    (comps, strip)
                 }
+                None => (Vec::new(), None),
+            };
+            if !comparisons.is_empty() {
+                value["offer_comparisons"] =
+                    serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null);
+            }
+            if let Some(mut strip) = fallback_strip {
+                if is_exact_model {
+                    decorate_affiliate(&mut strip, &state.affiliate_ctx);
+                }
+                let mut block = serde_json::json!({ "results": strip });
+                if !comparisons.is_empty() {
+                    block["offer_comparisons"] =
+                        serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null);
+                }
+                value["shopping"] = block;
             }
             true
         }
@@ -10958,15 +11040,38 @@ fn merge_local_and_web(
     // 1. Add local results first (they have richer content)
     for r in local {
         let norm = normalize(&r.url);
-        let indexed_price = r.price.filter(|&p| p > 0.0 && p.is_finite());
+        let is_editorial = is_editorial_or_review_page(&r.url, &r.title);
+        let indexed_price = if is_editorial {
+            None
+        } else {
+            r.price.filter(|&p| p > 0.0 && p.is_finite())
+        };
+        let host = url_host(&r.url);
+        let resolved_currency = if indexed_price.is_some() {
+            let mut c = r.currency.clone().map(|s| normalize_currency_str(&s));
+            if c.as_deref() == Some("USD") || c.is_none() {
+                if r.content.contains('\u{20a8}') || r.title.contains('\u{20a8}')
+                    || r.content.to_ascii_lowercase().contains("pkr")
+                    || (host.ends_with(".pk") && (r.content.contains("Rs") || r.title.contains("Rs")))
+                {
+                    c = Some("PKR".to_string());
+                } else if r.content.contains('₹') || r.title.contains('₹')
+                    || (host.ends_with(".in") && (r.content.contains("Rs") || r.title.contains("Rs")))
+                {
+                    c = Some("INR".to_string());
+                }
+            }
+            c
+        } else {
+            r.currency.clone()
+        };
         let (commerce, commerce_provenance) = if let Some(p) = indexed_price {
-            let host = url_host(&r.url);
             let prov_url = Some(r.url.clone());
             let src = Some("indexed_schema".to_string());
             let obs = r.timestamp;
             let facts = OfferFacts {
                 price: Some(p),
-                currency: r.currency.clone(),
+                currency: resolved_currency.clone(),
                 name: Some(r.title.clone()),
                 merchant: if host.is_empty() { None } else { Some(host) },
                 ..Default::default()
@@ -10998,7 +11103,7 @@ fn merge_local_and_web(
             is_local: true,
             published_date: None,
             price: indexed_price.map(|p| p.to_string()),
-            currency: r.currency,
+            currency: resolved_currency,
             quality: r.quality,
             post_cal_cap: None,
             engine_trust_mult: 1.0,
@@ -20628,17 +20733,14 @@ let mut results = match tokio::task::spawn_blocking(move || {
     };
 
     let shopping_fut = async {
-        let shop_budget_ms = remaining_for_post_ms.min(1200);
+        let shop_budget_ms = remaining_for_post_ms.min(1500);
         let has_preindexed_commerce = paginated_results
             .iter()
             .take(state.commerce_config.enrich_window)
             .any(|r| r.commerce.is_some());
-        if !is_commercial || shop_budget_ms < 1500 || has_preindexed_commerce {
+        if !is_commercial || (!has_preindexed_commerce && shop_budget_ms < 600) {
             return (None, std::collections::HashMap::<String, (String, Option<String>)>::new());
         }
-        let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
-            .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS))
-            .min(std::time::Duration::from_millis(shop_budget_ms));
         let mut shop_arr: Vec<serde_json::Value> = paginated_results
             .iter()
             .take(state.commerce_config.enrich_window)
@@ -20647,17 +20749,22 @@ let mut results = match tokio::task::spawn_blocking(move || {
         if shop_arr.is_empty() {
             return (None, std::collections::HashMap::new());
         }
-        let http_client = client.clone();
-        enrich_with_commerce_par(
-            &mut shop_arr,
-            move |url: String| {
-                let c = http_client.clone();
-                async move { fetch_page_html(&c, &url).await }
-            },
-            enrichment_wall,
-            state.commerce_config.enrich_window,
-        )
-        .await;
+        if !has_preindexed_commerce {
+            let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
+                .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS))
+                .min(std::time::Duration::from_millis(shop_budget_ms));
+            let http_client = client.clone();
+            enrich_with_commerce_par(
+                &mut shop_arr,
+                move |url: String| {
+                    let c = http_client.clone();
+                    async move { fetch_page_html(&c, &url).await }
+                },
+                enrichment_wall,
+                state.commerce_config.enrich_window,
+            )
+            .await;
+        }
         // Extract verified commerce prices by URL so returned `results` carry them too.
         let mut verified_prices: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
         for item in &shop_arr {
@@ -20703,7 +20810,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     if r.currency.is_none() {
                         r.currency = curr.clone();
                     }
-                } else if has_price_bound {
+                } else if has_price_bound && !is_editorial_or_review_page(&r.url, &r.title) {
                     if let Some(p_info) = r.get_price() {
                         r.price = Some(format!("{}", p_info.amount));
                         if r.currency.is_none() {
@@ -22025,15 +22132,24 @@ fn apply_search_intent_overrides(
             }
         }
 
-        // Override 7: Model-number + price/cost terms → transactional
-        // The classifier misses model-number patterns ("iphone 16 pro max price",
-        // "oneplus 12 price") — the word "price" alone is weak signal. When a known
-        // brand+model pattern co-occurs with a price/cost term, the intent is
-        // decisively transactional (P10/P11 style compensation for the linear probe).
-        if is_model_number_price_query(&q_lower, cfg) {
+        // Override 7: Model-number (+ optional price/cost terms) → transactional
+        // The classifier misses model-number patterns ("iphone 15", "iphone 16 pro max price",
+        // "oneplus 12 price"). When a known brand+model pattern appears (and is not a
+        // how-to/troubleshooting/comparison query), the intent is transactional.
+        let is_non_buying_model_q = q_lower.starts_with("how ")
+            || q_lower.starts_with("why ")
+            || q_lower.starts_with("what ")
+            || q_lower.contains(" vs ")
+            || q_lower.contains(" versus ")
+            || q_lower.contains("fix ")
+            || q_lower.contains("reset ")
+            || q_lower.contains("repair ")
+            || q_lower.contains("tutorial")
+            || q_lower.contains("release date");
+        if is_model_number_price_query(&q_lower, cfg) || (is_exact_model_query(&q_lower, cfg) && !is_non_buying_model_q) {
             if intent.intent != "transactional" || intent.confidence < 0.60 {
                 tracing::info!(
-                    "INTENT OVERRIDE (DECISIVE): model-number price query '{}' was '{}' (conf={:.3}) -> transactional",
+                    "INTENT OVERRIDE (DECISIVE): model-number query '{}' was '{}' (conf={:.3}) -> transactional",
                     q, intent.intent, intent.confidence
                 );
                 intent.intent = "transactional".to_string();

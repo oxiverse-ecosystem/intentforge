@@ -1378,10 +1378,27 @@ fn parse_date_string(date_str: &str) -> Option<u64> {
 // price/priceCurrency attributes from HTML before content stripping.
 
 fn normalize_crawler_currency(s: &str) -> String {
-    let lower = s.trim().to_lowercase();
-    if lower.contains('$') || lower.contains("usd") || lower.contains("dollar") {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.contains("pkr") || trimmed.contains('\u{20a8}') {
+        "PKR".to_string()
+    } else if lower.contains("sgd") || lower.contains("s$") {
+        "SGD".to_string()
+    } else if lower.contains("aed") {
+        "AED".to_string()
+    } else if lower.contains("myr") {
+        "MYR".to_string()
+    } else if lower.contains("bdt") {
+        "BDT".to_string()
+    } else if lower.contains("lkr") {
+        "LKR".to_string()
+    } else if lower.contains("npr") {
+        "NPR".to_string()
+    } else if lower.contains('$') || lower.contains("usd") || lower.contains("dollar") {
         if lower.contains("can") || lower.contains("cad") { "CAD".to_string() }
         else if lower.contains("au") || lower.contains("aud") { "AUD".to_string() }
+        else if lower.contains("nz") || lower.contains("nzd") { "NZD".to_string() }
+        else if lower.contains("hk") || lower.contains("hkd") { "HKD".to_string() }
         else { "USD".to_string() }
     } else if lower.contains('€') || lower.contains("eur") || lower.contains("euro") {
         "EUR".to_string()
@@ -1391,8 +1408,24 @@ fn normalize_crawler_currency(s: &str) -> String {
         "INR".to_string()
     } else if lower.contains('¥') || lower.contains("jpy") || lower.contains("yen") {
         "JPY".to_string()
+    } else if trimmed.len() == 3 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        trimmed.to_ascii_uppercase()
     } else {
         "USD".to_string()
+    }
+}
+
+fn is_editorial_json_ld_type(val: &serde_json::Value) -> bool {
+    let check_type = |t: &str| -> bool {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "article" | "newsarticle" | "blogposting" | "review" | "itemlist" | "collectionpage"
+        )
+    };
+    match val.get("@type") {
+        Some(serde_json::Value::String(s)) => check_type(s),
+        Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str().is_some_and(check_type)),
+        _ => false,
     }
 }
 
@@ -1402,6 +1435,9 @@ fn extract_price_and_currency(document: &Html) -> (Option<f64>, Option<String>) 
         for script_elem in document.select(&script_selector) {
             let json_text = script_elem.text().collect::<Vec<_>>().join("");
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_text) {
+                if is_editorial_json_ld_type(&val) {
+                    continue;
+                }
                 if let Some((p, c)) = find_price_in_json_ld(&val) {
                     return (Some(p), Some(c));
                 }
