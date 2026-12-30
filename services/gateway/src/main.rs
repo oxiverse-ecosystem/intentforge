@@ -21019,8 +21019,10 @@ let mut results = match tokio::task::spawn_blocking(move || {
         snapshot_id: Some(snapshot_id),
     };
 
-    // Cache full post-filter ranked list (independent of limit/offset) for 5 minutes
-    if !results.is_empty() {
+    // Cache full post-filter ranked list (independent of limit/offset) for 5 minutes,
+    // but NEVER cache degraded local-only fallback when every SearXNG instance failed.
+    let upstream_degraded = searx_instances_total > 0 && searx_instances_ok == 0;
+    if !results.is_empty() && !upstream_degraded {
         if let Ok(mut full_val) = serde_json::to_value(&response) {
             if let Some(obj) = full_val.as_object_mut() {
                 obj.insert("results".to_string(), serde_json::to_value(&results).unwrap_or_default());
@@ -21033,9 +21035,9 @@ let mut results = match tokio::task::spawn_blocking(move || {
         }
     }
 
-    // Cache this page for 5 minutes — but never cache empty results
+    // Cache this page for 5 minutes — but never cache empty or upstream-degraded results
     let response_json = serde_json::to_string(&response).unwrap_or_default();
-    if !response.results.is_empty() {
+    if !response.results.is_empty() && !upstream_degraded {
         state.cache.put(cache_key.clone(), response_json.clone(), Duration::from_secs(300));
     }
     // Notify any dedup waiters that the result is ready (even if empty, to prevent hanging)
