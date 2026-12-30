@@ -3,6 +3,118 @@
   "note": "Runtime-loaded per-merchant affiliate program config. Each entry describes HOW to build an affiliate link for a specific merchant or marketplace. Adding a new merchant requires ONLY editing this file — no recompile. All credentials come from ENVIRONMENT VARIABLES (see key_env / param_env), never hardcoded here. A merchant matches when the result URL's host equals or ends with the 'host_suffix' field (label-boundary match, case-insensitive).",
   "programs": [
     {
+      "id": "cuelinks_amazon_in",
+      "name": "Cuelinks (Amazon India)",
+      "network": "Cuelinks",
+      "host_suffix": "amazon.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_flipkart",
+      "name": "Cuelinks (Flipkart)",
+      "network": "Cuelinks",
+      "host_suffix": "flipkart.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_myntra",
+      "name": "Cuelinks (Myntra)",
+      "network": "Cuelinks",
+      "host_suffix": "myntra.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_ajio",
+      "name": "Cuelinks (AJIO)",
+      "network": "Cuelinks",
+      "host_suffix": "ajio.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_tatacliq",
+      "name": "Cuelinks (Tata CLiQ)",
+      "network": "Cuelinks",
+      "host_suffix": "tatacliq.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_croma",
+      "name": "Cuelinks (Croma)",
+      "network": "Cuelinks",
+      "host_suffix": "croma.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_nykaa",
+      "name": "Cuelinks (Nykaa)",
+      "network": "Cuelinks",
+      "host_suffix": "nykaa.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
       "id": "sovrn_commerce",
       "name": "Sovrn Commerce",
       "host_suffix": null,
