@@ -5702,9 +5702,11 @@ fn select_shopping_strip_for_geo(
             };
             let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let host = url_host(url);
-            let currency = commerce
+            let currency = r
                 .get("currency")
                 .and_then(|v| v.as_str())
+                .or_else(|| commerce.pointer("/data/currency").and_then(|v| v.as_str()))
+                .or_else(|| commerce.get("currency").and_then(|v| v.as_str()))
                 .unwrap_or("")
                 .to_uppercase();
             if host.ends_with(".pk") || currency == "PKR" {
