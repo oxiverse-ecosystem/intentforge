@@ -407,6 +407,22 @@ impl SymSpellIndex {
         // which flips is_known_misspelling() true and exempts them. No per-query literals,
         // no bigram heuristics — purely the known-misspelling seed list. General and
         // future-proof: any absent word the engine should correct simply gets a seed.
+        let is_transposition = |a_str: &str, b_str: &str| -> bool {
+            a_str.len() >= 4
+                && a_str.len() == b_str.len()
+                && a_str.is_ascii()
+                && b_str.is_ascii()
+                && {
+                    let a = a_str.as_bytes();
+                    let b = b_str.as_bytes();
+                    let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+                    diffs.len() == 2
+                        && diffs[1] == diffs[0] + 1
+                        && a[diffs[0]] == b[diffs[1]]
+                        && a[diffs[1]] == b[diffs[0]]
+                }
+        };
+
         let best_dist = self.compute_edit_distance(word_lower, best);
         let absent = !self.exact_map.contains_key(word_lower)
             && !self.is_known_misspelling(word_lower);
@@ -416,33 +432,18 @@ impl SymSpellIndex {
                 // AND single adjacent transpositions (pyhton->python, javascirpt->javascript).
                 let collapsed_input = Self::collapse_doubles(word_lower);
                 let collapsed_best = Self::collapse_doubles(&best);
-                let is_transposition = word_lower.len() >= 4
-                    && word_lower.len() == best.len()
-                    && word_lower.is_ascii()
-                    && best.is_ascii()
-                    && {
-                        let a = word_lower.as_bytes();
-                        let b = best.as_bytes();
-                        let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
-                        diffs.len() == 2
-                            && diffs[1] == diffs[0] + 1
-                            && a[diffs[0]] == b[diffs[1]]
-                            && a[diffs[1]] == b[diffs[0]]
-                    };
-                if collapsed_input != collapsed_best && !is_transposition {
+                if collapsed_input != collapsed_best && !is_transposition(word_lower, best) {
                     return None;
                 }
             } else {
-                // distance-1: block ONLY when the correction is NOT a genuine
-                // typo. An absent word with natural bigrams (skoda->soda,
-                // yawn->yarn, biryani->bryan, ramen->raven) is a real
-                // brand/term, not a typo -> block. A genuine single-edit typo
-                // (housr->house, pythn->python, pthon->python, ngnix->nginx)
-                // carries a phonotactic scar (unnatural bigram + perplexity
-                // ratio >= 1.4) -> allow the correction. Unconditional blocking
-                // here previously broke legitimate typos (regression:
-                // test_housr_corrected_to_house).
-                if !self.is_genuine_dist1_typo(word_lower, &best) {
+                // distance-1: allow single adjacent transpositions (tutorail->tutorial,
+                // recieve->receive) when the candidate is a real dictionary word, since
+                // transposed bigrams can be phonotactically natural ("ai" in tutorail).
+                // Otherwise require a genuine phonotactic scar so real absent words
+                // (skoda->soda, yawn->yarn, biryani->bryan, ramen->raven) stay protected.
+                let allow_transposition = is_transposition(word_lower, best)
+                    && candidate_freq(best) >= MIN_FREQ_THRESHOLD * 10.0;
+                if !allow_transposition && !self.is_genuine_dist1_typo(word_lower, &best) {
                     return None;
                 }
             }
@@ -2623,6 +2624,14 @@ mod tests {
         let (corrected, changed) = correct_query(&index, "webex vs zoom");
         assert!(!changed, "query with 'webex' must not be spell-changed");
         assert_eq!(corrected, "webex vs zoom");
+    }
+
+    #[test]
+    fn test_pyhton_tutorail_corrected_to_python_tutorial() {
+        let index = SymSpellIndex::build();
+        let (corrected, changed) = correct_query(&index, "pyhton tutorail");
+        assert!(changed, "pyhton tutorail should be spell-corrected");
+        assert_eq!(corrected, "python tutorial");
     }
 }
 
