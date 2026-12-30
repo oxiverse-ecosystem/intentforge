@@ -68,7 +68,22 @@
     "reuters.com",
     "bloomberg.com",
     "wsj.com",
-    "yahoo.com"
+    "yahoo.com",
+    "iphoneincanada.ca",
+    "igeeksblog.com",
+    "runnersworld.com"
+  ],
+  "blocked_path_segments": [
+    "/compare",
+    "/newsroom",
+    "/support/",
+    "/kb/",
+    "/blog/",
+    "/review/",
+    "/reviews/",
+    "/guide/",
+    "/guides/",
+    "/wiki/"
   ],
   "blocked_subdomain_prefixes": [
     "support",

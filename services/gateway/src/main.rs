@@ -5754,10 +5754,17 @@ async fn handle_shopping(
             // A zero wall is safe with no special case: the wave loop starts no
             // fetch, facts already copied from the shopping block stay attached,
             // and everything else keeps its honest null provenance.
+            // Skip redundant second-pass scraping on /shopping when handle_search
+            // already spent >=2.5s; keeps /api/shopping latency aligned with /search.
             let has_indexed_commerce = arr.iter().any(|item| item.get("commerce").is_some());
-            let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed())
-                .min(std::time::Duration::from_millis(1000));
-            if !has_indexed_commerce && second_pass_wall >= std::time::Duration::from_millis(600) {
+            let elapsed_ms = shopping_started.elapsed().as_millis() as u64;
+            let second_pass_wall = if elapsed_ms < 2500 {
+                commerce_wall_for_elapsed(shopping_started.elapsed())
+                    .min(std::time::Duration::from_millis(600))
+            } else {
+                std::time::Duration::ZERO
+            };
+            if !has_indexed_commerce && second_pass_wall >= std::time::Duration::from_millis(400) {
                 enrich_with_commerce_par(
                     arr,
                     move |url: String| {
@@ -6418,6 +6425,8 @@ struct NonMerchantHostsFile {
     blocked_domains: Vec<String>,
     #[serde(default)]
     blocked_subdomain_prefixes: Vec<String>,
+    #[serde(default)]
+    blocked_path_segments: Vec<String>,
 }
 
 fn non_merchant_hosts() -> &'static NonMerchantHostsFile {
@@ -6455,6 +6464,14 @@ fn is_non_merchant_url(url: &str, title: &str) -> bool {
         {
             return true;
         }
+    }
+    let url_lower = url.to_lowercase();
+    if cfg
+        .blocked_path_segments
+        .iter()
+        .any(|seg| !seg.is_empty() && url_lower.contains(&seg.to_lowercase()))
+    {
+        return true;
     }
     is_editorial_or_review_page(url, title)
 }
@@ -10741,6 +10758,7 @@ impl CircuitBreaker {
 
     fn record_failure(&self, engine: &str) {
         let mut engines = self.engines.lock();
+        let now = Instant::now();
         let health = engines.entry(engine.to_string()).or_insert(EngineHealth {
             consecutive_failures: 0,
             last_failure: None,
@@ -10750,16 +10768,20 @@ impl CircuitBreaker {
             total_results_returned: 0,
             last_success: None,
         });
-        health.consecutive_failures += 1;
-        health.last_failure = Some(Instant::now());
         health.total_failures += 1;
+        // Debounce concurrent in-flight failures from the same burst so 6 parallel
+        // queries don't escalate consecutive_failures 1->7 in milliseconds.
+        if health.open_until.map(|t| t > now).unwrap_or(false) {
+            return;
+        }
+        health.consecutive_failures += 1;
+        health.last_failure = Some(now);
 
-        // Immediate backoff on first failure, exponential after that
-        // First failure: 15s, second: 30s, third: 60s, ... capped at 5 min
-        // This prevents every request from waiting for timeouts when an engine is down.
-        let backoff_secs = 15u64 * 2u64.pow(health.consecutive_failures.saturating_sub(1));
-        let backoff = Duration::from_secs(backoff_secs.min(300));
-        health.open_until = Some(Instant::now() + backoff);
+        // Short transient backoff: 10s on first failure, capped at 20s so a
+        // rate-limit burst doesn't black out SearXNG for 5 minutes.
+        let backoff_secs = (10u64 * health.consecutive_failures as u64).min(20);
+        let backoff = Duration::from_secs(backoff_secs);
+        health.open_until = Some(now + backoff);
         tracing::warn!(
             "Circuit OPEN for engine '{}' — {} failures, backing off {:?}",
             engine, health.consecutive_failures, backoff
