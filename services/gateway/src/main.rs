@@ -6522,6 +6522,33 @@ fn is_non_merchant_url(url: &str, title: &str) -> bool {
     is_editorial_or_review_page(url, title)
 }
 
+/// Decorate `/search` and `/search/fast` results with affiliate links:
+/// - When `is_commercial` is true, decorate every eligible store result.
+/// - Even when the query is classified informational (e.g. `ajio jeans`,
+///   `myntra kurta`, `wireless earbuds`, `nike running shoes`), still decorate
+///   results that match a configured per-merchant program or carry `commerce`
+///   product data, while leaving non-store pages untouched.
+fn decorate_search_results(
+    results: &mut [serde_json::Value],
+    is_commercial: bool,
+    ctx: &AffiliateCtx,
+) {
+    if is_commercial {
+        decorate_affiliate(results, ctx);
+        return;
+    }
+    for r in results.iter_mut() {
+        let Some(url) = r.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let has_program = ctx.match_program(url).is_some();
+        let has_commerce = r.get("commerce").is_some();
+        if has_program || has_commerce {
+            decorate_affiliate(std::slice::from_mut(r), ctx);
+        }
+    }
+}
+
 fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
     for r in results.iter_mut() {
         if !r.is_object() {
@@ -16695,7 +16722,13 @@ async fn handle_search(
     }
     if let Some(cached) = state.cache.get(&cache_key) {
         tracing::info!("Cache hit for query: {}", q_corrected_cleaned);
-        let value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        let is_comm = value.get("intent").and_then(|v| v.as_str()) == Some("transactional")
+            || is_exact_model_query(&q_corrected_cleaned.to_lowercase(), &state.exact_model_config)
+            || state.commerce_signals.has_transactional_keyword(&q_corrected_cleaned);
+        if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
+            decorate_search_results(arr, is_comm, &state.affiliate_ctx);
+        }
         return (axum::http::StatusCode::OK, Json(value));
     }
     // Full-list cache hit: slice the exact same post-filter ranked list for any
@@ -16717,9 +16750,7 @@ async fn handle_search(
                 if let Some(obj) = parsed.as_object_mut() {
                     obj.remove("_is_commercial");
                     obj.remove("_has_price_bound");
-                    if is_comm {
-                        decorate_affiliate(&mut page, &state.affiliate_ctx);
-                    }
+                    decorate_search_results(&mut page, is_comm, &state.affiliate_ctx);
                     if has_pbound {
                         let verified_n = page.iter().filter(|r| r.get("price").map(|p| !p.is_null()).unwrap_or(false)).count();
                         obj.insert("price_verified".to_string(), serde_json::json!(verified_n));
@@ -21139,16 +21170,10 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // it null when credentials are missing). The gate is the signal-driven
     // `is_commercial_intent` classifier (transactional label / strong
     // transactional distribution / price bound), NOT a keyword check.
-    let response_json = serde_json::to_value(&response).unwrap_or(serde_json::json!({}));
-    let final_json = if is_commercial {
-        let mut v = response_json;
-        if let Some(arr) = v.get_mut("results").and_then(|r| r.as_array_mut()) {
-            decorate_affiliate(arr, &state.affiliate_ctx);
-        }
-        v
-    } else {
-        response_json
-    };
+    let mut final_json = serde_json::to_value(&response).unwrap_or(serde_json::json!({}));
+    if let Some(arr) = final_json.get_mut("results").and_then(|r| r.as_array_mut()) {
+        decorate_search_results(arr, is_commercial, &state.affiliate_ctx);
+    }
     (axum::http::StatusCode::OK, Json(final_json))
 }
 
@@ -22612,9 +22637,15 @@ async fn handle_search_fast(
     }
 
     // Check cache first
+    let q_lower = q.to_lowercase();
+    let is_fast_commercial = is_exact_model_query(&q_lower, &state.exact_model_config)
+        || state.commerce_signals.has_transactional_keyword(&q_lower);
     let cache_key = fast_cache_key(&q, limit);
     if let Some(cached) = state.cache.get(&cache_key) {
-        let value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
+            decorate_search_results(arr, is_fast_commercial, &state.affiliate_ctx);
+        }
         return (axum::http::StatusCode::OK, Json(value));
     }
 
@@ -22656,16 +22687,20 @@ async fn handle_search_fast(
         if filtered.is_empty() { results } else { filtered }
     };
     results.truncate(limit);
-    let response = serde_json::json!({
+    let mut response = serde_json::json!({
         "source": "local",
         "results": results,
         "count": results.len(),
     });
 
-    // Cache for 5 minutes
+    // Cache raw undecorated response for 5 minutes
     let response_json = serde_json::to_string(&response).unwrap_or_default();
     if !results.is_empty() {
         state.cache.put(cache_key, response_json, Duration::from_secs(300));
+    }
+
+    if let Some(arr) = response.get_mut("results").and_then(|r| r.as_array_mut()) {
+        decorate_search_results(arr, is_fast_commercial, &state.affiliate_ctx);
     }
 
     (axum::http::StatusCode::OK, Json(response))
