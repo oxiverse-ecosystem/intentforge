@@ -5683,6 +5683,51 @@ fn select_shopping_strip(
     }
 }
 
+fn select_shopping_strip_for_geo(
+    enriched: &[serde_json::Value],
+    limit: usize,
+    geo_country: Option<&str>,
+) -> Option<Vec<serde_json::Value>> {
+    let is_india = geo_country
+        .map(|c| c.eq_ignore_ascii_case("in"))
+        .unwrap_or(false);
+    if !is_india {
+        return select_shopping_strip(enriched, limit);
+    }
+    let filtered: Vec<serde_json::Value> = enriched
+        .iter()
+        .filter(|r| {
+            let Some(commerce) = r.get("commerce") else {
+                return false;
+            };
+            let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let host = url_host(url);
+            let currency = r
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .or_else(|| commerce.pointer("/data/currency").and_then(|v| v.as_str()))
+                .or_else(|| commerce.get("currency").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_uppercase();
+            if host.ends_with(".pk") || currency == "PKR" {
+                return false;
+            }
+            let is_local = r.get("is_local").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_local && !currency.is_empty() && currency != "INR" {
+                return false;
+            }
+            true
+        })
+        .take(limit)
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
 /// GET /shopping — the user-facing commerce search endpoint (ROADMAP item 2).
 ///
 /// DESIGN CONTRACT: this endpoint MUST reuse the EXACT same ranking pipeline as
@@ -5754,10 +5799,17 @@ async fn handle_shopping(
             // A zero wall is safe with no special case: the wave loop starts no
             // fetch, facts already copied from the shopping block stay attached,
             // and everything else keeps its honest null provenance.
+            // Skip redundant second-pass scraping on /shopping when handle_search
+            // already spent >=2.5s; keeps /api/shopping latency aligned with /search.
             let has_indexed_commerce = arr.iter().any(|item| item.get("commerce").is_some());
-            let second_pass_wall = commerce_wall_for_elapsed(shopping_started.elapsed())
-                .min(std::time::Duration::from_millis(1000));
-            if !has_indexed_commerce && second_pass_wall >= std::time::Duration::from_millis(600) {
+            let elapsed_ms = shopping_started.elapsed().as_millis() as u64;
+            let second_pass_wall = if elapsed_ms < 2500 {
+                commerce_wall_for_elapsed(shopping_started.elapsed())
+                    .min(std::time::Duration::from_millis(600))
+            } else {
+                std::time::Duration::ZERO
+            };
+            if !has_indexed_commerce && second_pass_wall >= std::time::Duration::from_millis(400) {
                 enrich_with_commerce_par(
                     arr,
                     move |url: String| {
@@ -5783,8 +5835,9 @@ async fn handle_shopping(
                     let needs_strip = value
                         .get("shopping")
                         .map_or(true, |v| v.is_null() || v.get("results").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()));
+                    let geo_cc = value.pointer("/geo_location/country_code").and_then(|v| v.as_str());
                     let strip = if needs_strip {
-                        select_shopping_strip(arr_ref, state.commerce_config.mainpath_top_n)
+                        select_shopping_strip_for_geo(arr_ref, state.commerce_config.mainpath_top_n, geo_cc)
                     } else {
                         None
                     };
@@ -5792,10 +5845,11 @@ async fn handle_shopping(
                 }
                 None => (Vec::new(), None),
             };
-            if !comparisons.is_empty() {
-                value["offer_comparisons"] =
-                    serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null);
-            }
+            value["offer_comparisons"] = if comparisons.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null)
+            };
             if let Some(mut strip) = fallback_strip {
                 decorate_affiliate(&mut strip, &state.affiliate_ctx);
                 let mut block = serde_json::json!({ "results": strip });
@@ -6418,6 +6472,8 @@ struct NonMerchantHostsFile {
     blocked_domains: Vec<String>,
     #[serde(default)]
     blocked_subdomain_prefixes: Vec<String>,
+    #[serde(default)]
+    blocked_path_segments: Vec<String>,
 }
 
 fn non_merchant_hosts() -> &'static NonMerchantHostsFile {
@@ -6456,7 +6512,34 @@ fn is_non_merchant_url(url: &str, title: &str) -> bool {
             return true;
         }
     }
+    let url_lower = url.to_lowercase();
+    if cfg
+        .blocked_path_segments
+        .iter()
+        .any(|seg| !seg.is_empty() && url_lower.contains(&seg.to_lowercase()))
+    {
+        return true;
+    }
     is_editorial_or_review_page(url, title)
+}
+
+/// Decorate `/search` and `/search/fast` results with affiliate links
+/// regardless of query intent: every eligible store result receives an
+/// `affiliate` object, and any non-store / undecorated result explicitly
+/// carries `"affiliate": null` so the JSON contract is uniform.
+fn decorate_search_results(
+    results: &mut [serde_json::Value],
+    _is_commercial: bool,
+    ctx: &AffiliateCtx,
+) {
+    decorate_affiliate(results, ctx);
+    for r in results.iter_mut() {
+        if let Some(obj) = r.as_object_mut() {
+            if !obj.contains_key("affiliate") {
+                obj.insert("affiliate".to_string(), serde_json::Value::Null);
+            }
+        }
+    }
 }
 
 fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
@@ -8310,12 +8393,12 @@ fn geo_relevance_score(title: &str, content: &str, url: &str, geo: &geoloc::GeoL
         if host_lower.ends_with(&format!(".{}", code_lower))
             || url.to_lowercase().contains(&format!("/{}/", code_lower))
         {
-            boost = boost.max(0.15);
+            boost = boost.max(if code_lower == "in" { 0.35 } else { 0.15 });
         }
         if code_lower == "in"
             && (text.contains('₹') || text.contains(" inr") || text.contains("rs.") || text.contains("rs "))
         {
-            boost = boost.max(0.15);
+            boost = boost.max(0.35);
         }
     }
 
@@ -10741,6 +10824,7 @@ impl CircuitBreaker {
 
     fn record_failure(&self, engine: &str) {
         let mut engines = self.engines.lock();
+        let now = Instant::now();
         let health = engines.entry(engine.to_string()).or_insert(EngineHealth {
             consecutive_failures: 0,
             last_failure: None,
@@ -10750,16 +10834,20 @@ impl CircuitBreaker {
             total_results_returned: 0,
             last_success: None,
         });
-        health.consecutive_failures += 1;
-        health.last_failure = Some(Instant::now());
         health.total_failures += 1;
+        // Debounce concurrent in-flight failures from the same burst so 6 parallel
+        // queries don't escalate consecutive_failures 1->7 in milliseconds.
+        if health.open_until.map(|t| t > now).unwrap_or(false) {
+            return;
+        }
+        health.consecutive_failures += 1;
+        health.last_failure = Some(now);
 
-        // Immediate backoff on first failure, exponential after that
-        // First failure: 15s, second: 30s, third: 60s, ... capped at 5 min
-        // This prevents every request from waiting for timeouts when an engine is down.
-        let backoff_secs = 15u64 * 2u64.pow(health.consecutive_failures.saturating_sub(1));
-        let backoff = Duration::from_secs(backoff_secs.min(300));
-        health.open_until = Some(Instant::now() + backoff);
+        // Short transient backoff: 10s on first failure, capped at 20s so a
+        // rate-limit burst doesn't black out SearXNG for 5 minutes.
+        let backoff_secs = (10u64 * health.consecutive_failures as u64).min(20);
+        let backoff = Duration::from_secs(backoff_secs);
+        health.open_until = Some(now + backoff);
         tracing::warn!(
             "Circuit OPEN for engine '{}' — {} failures, backing off {:?}",
             engine, health.consecutive_failures, backoff
@@ -16124,6 +16212,9 @@ fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f
             || (w.chars().any(|c| c.is_uppercase()) && w.chars().any(|c| c.is_lowercase()))
             || w.contains('_') || w.contains('-') || w.contains('.')
     });
+    let has_short_model_num = q
+        .split_whitespace()
+        .any(|w| !w.is_empty() && w.len() <= 4 && w.chars().all(|c| c.is_ascii_digit()));
 
     // Keyboard-gibberish-dominated query: if half or more tokens are keyboard
     // row runs (asdfghjkl, zxcvbnm, qwerty, etc.), the query is junk regardless
@@ -16153,7 +16244,7 @@ fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f
         ("junk".to_string(), valid_ratio)
     } else if mixed_kb_and_garbage {
         ("junk".to_string(), valid_ratio)
-    } else if valid_ratio < 0.5 && !has_european_word && !has_technical_token {
+    } else if valid_ratio < 0.5 && !has_european_word && !has_technical_token && !has_short_model_num && !(all_pronounceable && words.len() >= 2) {
         ("low".to_string(), valid_ratio)
     } else {
         ("".to_string(), valid_ratio)
@@ -16624,7 +16715,13 @@ async fn handle_search(
     }
     if let Some(cached) = state.cache.get(&cache_key) {
         tracing::info!("Cache hit for query: {}", q_corrected_cleaned);
-        let value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        let is_comm = value.get("intent").and_then(|v| v.as_str()) == Some("transactional")
+            || is_exact_model_query(&q_corrected_cleaned.to_lowercase(), &state.exact_model_config)
+            || state.commerce_signals.has_transactional_keyword(&q_corrected_cleaned);
+        if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
+            decorate_search_results(arr, is_comm, &state.affiliate_ctx);
+        }
         return (axum::http::StatusCode::OK, Json(value));
     }
     // Full-list cache hit: slice the exact same post-filter ranked list for any
@@ -16646,9 +16743,7 @@ async fn handle_search(
                 if let Some(obj) = parsed.as_object_mut() {
                     obj.remove("_is_commercial");
                     obj.remove("_has_price_bound");
-                    if is_comm {
-                        decorate_affiliate(&mut page, &state.affiliate_ctx);
-                    }
+                    decorate_search_results(&mut page, is_comm, &state.affiliate_ctx);
                     if has_pbound {
                         let verified_n = page.iter().filter(|r| r.get("price").map(|p| !p.is_null()).unwrap_or(false)).count();
                         obj.insert("price_verified".to_string(), serde_json::json!(verified_n));
@@ -18006,6 +18101,33 @@ async fn handle_search(
     let disambiguated_q = disambiguate_engine_query(&q, &intent.intent, &intent.expanded_queries);
     let expanded_queries = if intent.expanded_queries.len() > 1 {
         let mut eq = intent.expanded_queries.clone();
+        let has_sc_price = intent.structured_constraints.price_lt.is_some()
+            || intent.structured_constraints.price_gt.is_some()
+            || intent.structured_constraints.price_min.is_some()
+            || intent.structured_constraints.price_max.is_some();
+        let is_comm_exp = is_commercial_intent(
+            &intent.intent,
+            &intent.distribution,
+            has_sc_price,
+            &state.commerce_signals,
+            &q,
+            &state.exact_model_config,
+        );
+        if is_comm_exp {
+            eq.retain(|e| {
+                let el = e.to_lowercase();
+                !el.ends_with(" explained")
+                    && !el.ends_with(" overview")
+                    && !el.starts_with("what is ")
+                    && !el.ends_with(" for beginners")
+                    && !el.ends_with(" examples")
+                    && !el.starts_with("learn ")
+                    && !el.ends_with(" best resources")
+            });
+            if eq.is_empty() {
+                eq.push(q.clone());
+            }
+        }
         if disambiguated_q != q {
             eq.insert(0, disambiguated_q);
         }
@@ -20886,7 +21008,8 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 verified_prices.insert(u.to_string(), (c_price, curr));
             }
         }
-        let strip = select_shopping_strip(&shop_arr, state.commerce_config.mainpath_top_n);
+        let geo_cc = geo_location.as_ref().and_then(|g| g.country_code.as_deref());
+        let strip = select_shopping_strip_for_geo(&shop_arr, state.commerce_config.mainpath_top_n, geo_cc);
         let block = match strip {
             None => None,
             Some(mut strip) => {
@@ -20896,10 +21019,11 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 let mut block = serde_json::json!({ "results": strip });
                 if let Some(arr_ref) = block.get("results").and_then(|v| v.as_array()) {
                     let comparisons = build_offer_comparisons(arr_ref);
-                    if !comparisons.is_empty() {
-                        block["offer_comparisons"] =
-                            serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null);
-                    }
+                    block["offer_comparisons"] = if comparisons.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::to_value(comparisons).unwrap_or(serde_json::Value::Null)
+                    };
                 }
                 Some(block)
             }
@@ -20920,7 +21044,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     if r.currency.is_none() {
                         r.currency = curr.clone();
                     }
-                } else if has_price_bound && !is_editorial_or_review_page(&r.url, &r.title) {
+                } else if has_price_bound && !is_non_merchant_url(&r.url, &r.title) {
                     if let Some(p_info) = r.get_price() {
                         r.price = Some(format!("{}", p_info.amount));
                         if r.currency.is_none() {
@@ -20997,8 +21121,10 @@ let mut results = match tokio::task::spawn_blocking(move || {
         snapshot_id: Some(snapshot_id),
     };
 
-    // Cache full post-filter ranked list (independent of limit/offset) for 5 minutes
-    if !results.is_empty() {
+    // Cache full post-filter ranked list (independent of limit/offset) for 5 minutes,
+    // but NEVER cache degraded local-only fallback when every SearXNG instance failed.
+    let upstream_degraded = searx_instances_total > 0 && searx_instances_ok == 0;
+    if !results.is_empty() && !upstream_degraded {
         if let Ok(mut full_val) = serde_json::to_value(&response) {
             if let Some(obj) = full_val.as_object_mut() {
                 obj.insert("results".to_string(), serde_json::to_value(&results).unwrap_or_default());
@@ -21011,9 +21137,9 @@ let mut results = match tokio::task::spawn_blocking(move || {
         }
     }
 
-    // Cache this page for 5 minutes — but never cache empty results
+    // Cache this page for 5 minutes — but never cache empty or upstream-degraded results
     let response_json = serde_json::to_string(&response).unwrap_or_default();
-    if !response.results.is_empty() {
+    if !response.results.is_empty() && !upstream_degraded {
         state.cache.put(cache_key.clone(), response_json.clone(), Duration::from_secs(300));
     }
     // Notify any dedup waiters that the result is ready (even if empty, to prevent hanging)
@@ -21038,16 +21164,10 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // it null when credentials are missing). The gate is the signal-driven
     // `is_commercial_intent` classifier (transactional label / strong
     // transactional distribution / price bound), NOT a keyword check.
-    let response_json = serde_json::to_value(&response).unwrap_or(serde_json::json!({}));
-    let final_json = if is_commercial {
-        let mut v = response_json;
-        if let Some(arr) = v.get_mut("results").and_then(|r| r.as_array_mut()) {
-            decorate_affiliate(arr, &state.affiliate_ctx);
-        }
-        v
-    } else {
-        response_json
-    };
+    let mut final_json = serde_json::to_value(&response).unwrap_or(serde_json::json!({}));
+    if let Some(arr) = final_json.get_mut("results").and_then(|r| r.as_array_mut()) {
+        decorate_search_results(arr, is_commercial, &state.affiliate_ctx);
+    }
     (axum::http::StatusCode::OK, Json(final_json))
 }
 
@@ -22511,9 +22631,15 @@ async fn handle_search_fast(
     }
 
     // Check cache first
+    let q_lower = q.to_lowercase();
+    let is_fast_commercial = is_exact_model_query(&q_lower, &state.exact_model_config)
+        || state.commerce_signals.has_transactional_keyword(&q_lower);
     let cache_key = fast_cache_key(&q, limit);
     if let Some(cached) = state.cache.get(&cache_key) {
-        let value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
+            decorate_search_results(arr, is_fast_commercial, &state.affiliate_ctx);
+        }
         return (axum::http::StatusCode::OK, Json(value));
     }
 
@@ -22555,16 +22681,20 @@ async fn handle_search_fast(
         if filtered.is_empty() { results } else { filtered }
     };
     results.truncate(limit);
-    let response = serde_json::json!({
+    let mut response = serde_json::json!({
         "source": "local",
         "results": results,
         "count": results.len(),
     });
 
-    // Cache for 5 minutes
+    // Cache raw undecorated response for 5 minutes
     let response_json = serde_json::to_string(&response).unwrap_or_default();
     if !results.is_empty() {
         state.cache.put(cache_key, response_json, Duration::from_secs(300));
+    }
+
+    if let Some(arr) = response.get_mut("results").and_then(|r| r.as_array_mut()) {
+        decorate_search_results(arr, is_fast_commercial, &state.affiliate_ctx);
     }
 
     (axum::http::StatusCode::OK, Json(response))
