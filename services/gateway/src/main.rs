@@ -16187,12 +16187,14 @@ fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f
     // alphabetic run (e.g. "randomgibberish1234567890") is NOT — it's gibberish
     // with digits and must not legitimize the query. 12 chars covers every
     // real product/model identifier while excluding padded garbage.
-    let raw_tokens: Vec<&str> = q.split_whitespace().collect();
-    let has_technical_token = raw_tokens.iter().any(|w| {
+    let has_technical_token = words.iter().any(|w| {
         (w.chars().any(|c| c.is_numeric()) && w.len() <= 12)
             || (w.chars().any(|c| c.is_uppercase()) && w.chars().any(|c| c.is_lowercase()))
             || w.contains('_') || w.contains('-') || w.contains('.')
     });
+    let has_short_model_num = q
+        .split_whitespace()
+        .any(|w| !w.is_empty() && w.len() <= 4 && w.chars().all(|c| c.is_ascii_digit()));
 
     // Keyboard-gibberish-dominated query: if half or more tokens are keyboard
     // row runs (asdfghjkl, zxcvbnm, qwerty, etc.), the query is junk regardless
@@ -16222,7 +16224,7 @@ fn query_quality_flag(q: &str, spell_index: &spell::SymSpellIndex) -> (String, f
         ("junk".to_string(), valid_ratio)
     } else if mixed_kb_and_garbage {
         ("junk".to_string(), valid_ratio)
-    } else if valid_ratio < 0.5 && !has_european_word && !has_technical_token && !(all_pronounceable && words.len() >= 2) {
+    } else if valid_ratio < 0.5 && !has_european_word && !has_technical_token && !has_short_model_num && !(all_pronounceable && words.len() >= 2) {
         ("low".to_string(), valid_ratio)
     } else {
         ("".to_string(), valid_ratio)
