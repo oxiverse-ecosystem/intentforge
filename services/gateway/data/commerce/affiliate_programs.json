@@ -1,7 +1,935 @@
 {
   "version": 1,
-  "note": "Runtime-loaded per-merchant affiliate program config. Each entry describes HOW to build an affiliate link for a specific merchant or marketplace. Adding a new merchant requires ONLY editing this file — no recompile. All credentials come from ENVIRONMENT VARIABLES (see key_env / param_env), never hardcoded here. A merchant matches when the result URL's host equals or ends with the 'host_suffix' field (label-boundary match, case-insensitive).",
+  "note": "Runtime-loaded per-merchant affiliate program config. Each entry describes HOW to build an affiliate link for a specific merchant or marketplace. Adding a new merchant requires ONLY editing this file \u2014 no recompile. All credentials come from ENVIRONMENT VARIABLES (see key_env / param_env), never hardcoded here. A merchant matches when the result URL's host equals or ends with the 'host_suffix' field (label-boundary match, case-insensitive).",
   "programs": [
+    {
+      "id": "cuelinks_amazon_in",
+      "name": "Cuelinks (Amazon India)",
+      "network": "Cuelinks",
+      "host_suffix": "amazon.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_flipkart",
+      "name": "Cuelinks (Flipkart)",
+      "network": "Cuelinks",
+      "host_suffix": "flipkart.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_myntra",
+      "name": "Cuelinks (Myntra)",
+      "network": "Cuelinks",
+      "host_suffix": "myntra.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_ajio",
+      "name": "Cuelinks (AJIO)",
+      "network": "Cuelinks",
+      "host_suffix": "ajio.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_tatacliq",
+      "name": "Cuelinks (Tata CLiQ)",
+      "network": "Cuelinks",
+      "host_suffix": "tatacliq.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_croma",
+      "name": "Cuelinks (Croma)",
+      "network": "Cuelinks",
+      "host_suffix": "croma.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "cuelinks_nykaa",
+      "name": "Cuelinks (Nykaa)",
+      "network": "Cuelinks",
+      "host_suffix": "nykaa.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 110,
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": {
+        "subid": "{subid}"
+      },
+      "key_env": "CUELINKS_CID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13943_wearyourwords_in",
+      "name": "vCommission (Wearyourwords.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "wearyourwords.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13943&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13940_shop_doodhvalefarms_com",
+      "name": "vCommission (Doodhvalefarms.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "shop.doodhvalefarms.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13940&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13937_hokmakeup_com",
+      "name": "vCommission (Hokmakeup.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "hokmakeup.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13937&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13936_outzidr_com",
+      "name": "vCommission (Outzidr.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "outzidr.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13936&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13906_beyoung_in",
+      "name": "vCommission (Beyoung.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "beyoung.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13906&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13859_zofffoods_com",
+      "name": "vCommission (Zofffoods.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "zofffoods.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13859&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13768_fitspire_online",
+      "name": "vCommission (Fitspire.online Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "fitspire.online",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13768&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13749_boldfit_com",
+      "name": "vCommission (Boldfit.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "boldfit.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13749&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13701_store_jeenasikho_com",
+      "name": "vCommission (Store.jeenasikho.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "store.jeenasikho.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13701&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13667_tenxyou_com",
+      "name": "vCommission (Tenxyou.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "tenxyou.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13667&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13645_shoptupperware_in",
+      "name": "vCommission (Shoptupperware.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "shoptupperware.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13645&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13589_boggbag_com",
+      "name": "vCommission (Boggbag.com Ecommerce CPS - United States)",
+      "network": "vCommission",
+      "host_suffix": "boggbag.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13589&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13524_lavieworld_com",
+      "name": "vCommission (Lavieworld.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "lavieworld.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13524&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13512_alpino_store",
+      "name": "vCommission (Alpino.store Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "alpino.store",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13512&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13441_thesirona_com",
+      "name": "vCommission (Thesirona.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "thesirona.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13441&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13401_sanskrutihomes_in",
+      "name": "vCommission (Sanskrutihomes.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "sanskrutihomes.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13401&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13375_brillare_co_in",
+      "name": "vCommission (Brillare.co.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "brillare.co.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13375&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13363_bytepe_com",
+      "name": "vCommission (Bytepe.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "bytepe.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13363&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13307_havells_com",
+      "name": "vCommission (Havells.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "havells.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13307&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13114_fuelone_in",
+      "name": "vCommission (Fuelone.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "fuelone.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13114&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_13113_gritzo_com",
+      "name": "vCommission (Gritzo.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "gritzo.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=13113&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_12979_wonderchef_com",
+      "name": "vCommission (Wonderchef.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "wonderchef.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=12979&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_12939_ibacosmetics_com",
+      "name": "vCommission (Ibacosmetics.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "ibacosmetics.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=12939&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_12859_buyindusvalley_in",
+      "name": "vCommission (Buyindusvalley.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "buyindusvalley.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=12859&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_12839_thenaturalwash_com",
+      "name": "vCommission (Thenaturalwash.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "thenaturalwash.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=12839&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_12749_milton_in",
+      "name": "vCommission (Milton.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "milton.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=12749&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_11875_nilkamalfurniture_com",
+      "name": "vCommission (NilkamalFurniture.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "nilkamalfurniture.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=11875&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_11874_igp_com",
+      "name": "vCommission (IGP.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "igp.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=11874&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_11501_levi_in",
+      "name": "vCommission (Levi.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "levi.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=11501&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_11241_salty_co_in",
+      "name": "vCommission (Salty.co.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "salty.co.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=11241&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_11206_perforacare_com",
+      "name": "vCommission (Perforacare.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "perforacare.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=11206&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10782_guvi_in",
+      "name": "vCommission (Guvi.in CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "guvi.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10782&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10666_mymuse_in",
+      "name": "vCommission (Mymuse.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "mymuse.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10666&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10364_ajio_com",
+      "name": "vCommission (Ajio.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "ajio.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10364&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10351_moglix_com",
+      "name": "vCommission (Moglix.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "moglix.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10351&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10323_goboult_co_in",
+      "name": "vCommission (Goboult.co.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "goboult.co.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10323&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10255_truebasics_com",
+      "name": "vCommission (Truebasics.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "truebasics.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10255&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10248_themancompany_com",
+      "name": "vCommission (TheManCompany.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "themancompany.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10248&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10240_tatacliq_com",
+      "name": "vCommission (Tatacliq.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "tatacliq.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10240&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10207_rforrabbit_com",
+      "name": "vCommission (RforRabbit.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "rforrabbit.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10207&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10203_purevpn_com",
+      "name": "vCommission (PureVPN.com Utility CPA - Worldwide)",
+      "network": "vCommission",
+      "host_suffix": "purevpn.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10203&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10194_pepperfry_com",
+      "name": "vCommission (Pepperfry.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "pepperfry.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10194&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10183_nuawoman_com",
+      "name": "vCommission (Nuawoman.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "nuawoman.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10183&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10181_nordpass_com",
+      "name": "vCommission (NordPass.com Utility CPS - Worldwide (488))",
+      "network": "vCommission",
+      "host_suffix": "nordpass.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10181&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10175_neeshperfumes_com",
+      "name": "vCommission (Neeshperfumes.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "neeshperfumes.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10175&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10169_muscleblaze_com",
+      "name": "vCommission (Muscleblaze.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "muscleblaze.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10169&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10126_kapiva_in",
+      "name": "vCommission (Kapiva.in Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "kapiva.in",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10126&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10125_kamaayurveda_com",
+      "name": "vCommission (Kamaayurveda.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "kamaayurveda.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10125&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10111_hkvitals_com",
+      "name": "vCommission (HKvitals.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "hkvitals.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10111&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10109_healthkart_com",
+      "name": "vCommission (Healthkart.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "healthkart.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10109&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
+    {
+      "id": "vcommission_10081_firstcry_com",
+      "name": "vCommission (FirstCry.com Ecommerce CPS - India)",
+      "network": "vCommission",
+      "host_suffix": "firstcry.com",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 105,
+      "template": "https://track.vcommission.com/click?campaign_id=10081&pub_id={key}&url={url}",
+      "params": {
+        "p1": "{subid}"
+      },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": {},
+      "disclosed": true
+    },
     {
       "id": "sovrn_commerce",
       "name": "Sovrn Commerce",
@@ -9,13 +937,13 @@
       "kind": "wrap",
       "enabled": true,
       "priority": 100,
-      "template": "https://sovrn.co?key={key}&u={url}",
+      "template": "https://redirect.viglink.com?key={key}&u={url}",
       "params": {
         "cuid": "{subid}"
       },
       "key_env": "SOVRN_COMMERCE_KEY",
       "param_env": {},
-      "bid_floor": "0.10",
+      "bid_floor": null,
       "fallback_url": null,
       "bid_check_url": "https://api.viglink.com/api/bid?key={key}&out={url}",
       "disclosed": true

@@ -372,7 +372,7 @@ impl AffiliateCtx {
             n.enabled
                 && n.key_env
                     .as_ref()
-                    .map(|k| std::env::var(k).is_ok())
+                    .map(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
                     .unwrap_or(false)
         })
     }
@@ -398,7 +398,11 @@ impl AffiliateCtx {
             if !p.enabled {
                 continue;
             }
-            let has_key = p.key_env.as_ref().map(|k| std::env::var(k).is_ok()).unwrap_or(false);
+            let has_key = p
+                .key_env
+                .as_ref()
+                .map(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+                .unwrap_or(false);
             if !has_key {
                 continue;
             }
@@ -410,6 +414,8 @@ impl AffiliateCtx {
                         false
                     } else if host == suffix {
                         true
+                    } else if suffix.contains('.') {
+                        host.ends_with(&format!(".{}", suffix))
                     } else {
                         host.split('.').any(|label| label == suffix)
                     }

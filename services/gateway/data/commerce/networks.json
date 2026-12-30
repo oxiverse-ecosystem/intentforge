@@ -10,6 +10,27 @@
       "subid_description": "Coarse, non-identifying: the destination merchant host only (e.g. 'amazon.com'). No user id, session id, IP, or query text."
     },
     {
+      "id": "cuelinks",
+      "name": "Cuelinks",
+      "disclosure_label": "Cuelinks",
+      "subid_policy": "merchant_host",
+      "subid_description": "Coarse, non-identifying: the destination merchant host only (e.g. 'flipkart.com'). No user id, session id, IP, or query text."
+    },
+    {
+      "id": "admitad",
+      "name": "Admitad",
+      "disclosure_label": "Admitad",
+      "subid_policy": "merchant_host",
+      "subid_description": "Coarse, non-identifying: the destination merchant host only. No user id, session id, IP, or query text."
+    },
+    {
+      "id": "vcommission",
+      "name": "vCommission",
+      "disclosure_label": "vCommission",
+      "subid_policy": "merchant_host",
+      "subid_description": "Coarse, non-identifying: the destination merchant host only. No user id, session id, IP, or query text."
+    },
+    {
       "id": "skimlinks",
       "name": "Skimlinks",
       "disclosure_label": "Skimlinks",

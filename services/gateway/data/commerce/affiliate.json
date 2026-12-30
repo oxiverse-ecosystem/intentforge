@@ -8,13 +8,24 @@
       "enabled": true,
       "priority": 100,
       "network": "Sovrn Commerce",
-      "template": "https://sovrn.co?key={key}&u={url}",
+      "template": "https://redirect.viglink.com?key={key}&u={url}",
       "params": { "cuid": "{subid}" },
       "key_env": "SOVRN_COMMERCE_KEY",
       "param_env": {},
-      "bid_floor": "0.10",
+      "bid_floor": null,
       "fallback_url": null,
       "bid_check_url": "https://api.viglink.com/api/bid?key={key}&out={url}"
+    },
+    {
+      "id": "cuelinks",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 95,
+      "network": "Cuelinks",
+      "template": "https://linksredirect.com/?cid={key}&url={url}",
+      "params": { "subid": "{subid}" },
+      "key_env": "CUELINKS_CID",
+      "param_env": {}
     },
     {
       "id": "skimlinks",
@@ -26,6 +37,28 @@
       "params": {},
       "key_env": "SKIMLINKS_XID",
       "param_env": {}
+    },
+    {
+      "id": "admitad",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 85,
+      "network": "Admitad",
+      "template": "https://ad.admitad.com/g/{key}/?ulp={url}",
+      "params": { "subid": "{subid}" },
+      "key_env": "ADMITAD_CAMPAIGN_HASH",
+      "param_env": {}
+    },
+    {
+      "id": "vcommission",
+      "kind": "wrap",
+      "enabled": true,
+      "priority": 75,
+      "network": "vCommission",
+      "template": "https://track.vcommission.com/click?campaign_id={param:offer_id}&pub_id={key}&url={url}",
+      "params": { "p1": "{subid}" },
+      "key_env": "VCOMMISSION_AFF_ID",
+      "param_env": { "offer_id": "VCOMMISSION_OFFER_ID" }
     },
     {
       "id": "ebay_epn",

@@ -344,6 +344,7 @@ services:
       restart: always
 
   gateway:
+    image: services-gateway:latest
     build:
       context: ./gateway
       dockerfile: Dockerfile
@@ -355,6 +356,7 @@ services:
     env_file:
       - ../.env
     environment:
+      - GATEWAY_PORT=4010
       - INTENT_ENGINE_URL=http://intent-engine:3005
       # Enables the built-in development API key (`intentforge-dev-key`) that
       # guards /goals*, /shopping and /commerce/extract. Production must NOT set
@@ -367,7 +369,7 @@ services:
       - INDEXER_URL=http://indexer:6000
       # Master switch for affiliate link decoration (0/false/off disables all
       # affiliate blocks across /search and /shopping).
-      - INTENTFORGE_AFFILIATE_ENABLED=0
+      - INTENTFORGE_AFFILIATE_ENABLED=1
       # Thin-results gate: ON (default) keeps off-topic-free results instead of
       # discarding the whole set when no multi-term anchor exists. OFF restores
       # the old destructive skip. Used for A/B testing only.
@@ -414,11 +416,65 @@ services:
       invidious:
         condition: service_started
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:4000/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:4010/health"]
       interval: 30s
       timeout: 10s
       start_period: 30s
       retries: 5
+    restart: always
+
+  gateway-green:
+    image: services-gateway:latest
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    profiles: ["bluegreen"]
+    container_name: if-dev-gateway-green
+    mem_limit: 512m
+    mem_reservation: 256m
+    env_file:
+      - ../.env
+    environment:
+      - GATEWAY_PORT=4011
+      - INTENT_ENGINE_URL=http://intent-engine:3005
+      - INTENTFORGE_DEV_MODE=1
+      - SEARXNG_URL=http://searxng:8080
+      - SEARXNG2_URL=http://if-dev-searxng2:8081
+      - INVIDIOUS_URL=http://invidious:3000
+      - CRAWLER_URL=http://crawler:5001
+      - INDEXER_URL=http://indexer:6000
+      - INTENTFORGE_AFFILIATE_ENABLED=1
+      - INTENTFORGE_THIN_PRESERVE_OFF_TOPIC=1
+      - IF_GOAL_STORE=supabase
+      - IF_ANON_GOAL_TTL_HOURS=6
+    volumes:
+      - ./shared-signals:/tmp/vpn-signals
+      - ./shared-signals/resolv-gateway.conf:/etc/resolv.conf:ro
+      - ../data/geolite2:/var/lib/geolite2:ro
+      - ./gateway/data/commerce:/app/data/commerce:ro
+      - ./intent-engine/config/intent_calibration.json:/app/config/intent_calibration.json:ro
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4011/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: "no"
+
+  gateway-proxy:
+    image: nginx:alpine
+    container_name: if-dev-gateway-proxy
+    mem_limit: 64m
+    volumes:
+      - ./gateway-proxy/nginx.conf:/etc/nginx/nginx.conf:ro
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
     restart: always
 
   # Localhost access to the gateway WITHOUT going through the gluetun-published

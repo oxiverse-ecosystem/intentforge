@@ -3581,6 +3581,38 @@ fn is_question_or_howto(text: &str) -> bool {
 /// The resulting OfferFacts is marked source="extracted_from_text" by the caller.
 ///
 /// Returns Some((price, currency)) on the first match, None otherwise.
+fn is_non_product_price_context(snippet: &str) -> bool {
+    let lower = snippet.to_lowercase();
+    const NOISE: [&str; 12] = [
+        "shipping", "delivery", "save", "off", "emi", "month",
+        "installment", "coupon", "cashback", "discount", "rebate", "fee",
+    ];
+    NOISE.iter().any(|k| lower.contains(k))
+}
+
+fn detect_html_currency_hint(html: &str, match_start: usize) -> String {
+    let lo = match_start.saturating_sub(240);
+    let hi = (match_start + 240).min(html.len());
+    // Walk to valid UTF-8 char boundaries before slicing.
+    let mut start = lo;
+    while start < html.len() && !html.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = hi;
+    while end > start && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &html[start..end];
+    if let Some(idx) = window.to_lowercase().find("currency") {
+        let slice = &window[idx..window.len().min(idx + 60)];
+        let c = normalize_currency_str(slice);
+        if c != "USD" || slice.contains("USD") || slice.contains('$') {
+            return c;
+        }
+    }
+    normalize_currency_str(window)
+}
+
 fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
     // 1. Known price container patterns (high-signal, low-noise):
     //    Amazon-style: <span class="a-price"><span class="a-offscreen">$1,199.00</span>
@@ -3589,16 +3621,21 @@ fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
     static PRICE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let price_re = PRICE_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)(?:class\s*=\s*["'][^"']*(?:a-price|price|product-price|sale-price|offer-price|current-price|selling-price|deal-price)[^"']*["']|data-(?:price|amount|sale-price))\s*(?:[^>]*>\s*|\s*=\s*["'])\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|₨|Rs\.?|PKR|INR|USD|EUR|GBP)?\s*([\d,]+\.?\d*)"#
+            r#"(?i)(?:class\s*=\s*["'][^"']*(?:a-price|price|product-price|sale-price|offer-price|current-price|selling-price|deal-price)[^"']*["']|data-(?:price|amount|sale-price))\s*(?:[^>]*>\s*|\s*=\s*["'])\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|₨|Rs\.?|PKR|INR|USD|EUR|GBP|CAD|AUD)?\s*([\d,]+\.?\d*)"#
         ).unwrap()
     });
-    if let Some(caps) = price_re.captures(html) {
-        let raw = caps.get(1)?.as_str().replace(',', "");
-        if let Ok(v) = raw.parse::<f64>() {
-            if v > 0.0 && v < 10_000_000.0 {
-                let curr_str = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let currency = normalize_currency_str(curr_str);
-                return Some((v, currency));
+    for caps in price_re.captures_iter(html) {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        if is_non_product_price_context(full) {
+            continue;
+        }
+        if let Some(m1) = caps.get(1) {
+            let raw = m1.as_str().replace(',', "");
+            if let Ok(v) = raw.parse::<f64>() {
+                if v > 0.0 && v < 10_000_000.0 {
+                    let currency = normalize_currency_str(full);
+                    return Some((v, currency));
+                }
             }
         }
     }
@@ -3611,10 +3648,11 @@ fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
         ).unwrap()
     });
     if let Some(caps) = meta_price_re.captures(html) {
+        let m0 = caps.get(0)?;
         let raw = caps.get(1)?.as_str().replace(',', "");
         if let Ok(v) = raw.parse::<f64>() {
             if v > 0.0 && v < 10_000_000.0 {
-                let currency = "USD".to_string();
+                let currency = detect_html_currency_hint(html, m0.start());
                 return Some((v, currency));
             }
         }
@@ -3628,10 +3666,11 @@ fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
         ).unwrap()
     });
     if let Some(caps) = data_price_re.captures(html) {
+        let m0 = caps.get(0)?;
         let raw = caps.get(1)?.as_str().replace(',', "");
         if let Ok(v) = raw.parse::<f64>() {
             if v > 0.0 && v < 10_000_000.0 {
-                let currency = "USD".to_string();
+                let currency = detect_html_currency_hint(html, m0.start());
                 return Some((v, currency));
             }
         }
@@ -3647,16 +3686,21 @@ fn extract_price_from_html_patterns(html: &str) -> Option<(f64, String)> {
     static PRICE_TEXT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let price_text_re = PRICE_TEXT_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)<[^>]*(?:class|data-(?:price|amount|sale))\s*=\s*["'][^"'\n]*(?:price|amount|sale|offer|current|selling|deal)[^"'\n]*["'][^>]*>\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|₨|Rs\.?|PKR|INR|USD|EUR|GBP)\s*([\d,]+\.?\d*)\s*(?:</[^>]*>\s*)?</[^>]*>"#
+            r#"(?i)<[^>]*(?:class|data-(?:price|amount|sale))\s*=\s*["'][^"'\n]*(?:price|amount|sale|offer|current|selling|deal)[^"'\n]*["'][^>]*>\s*(?:<[^>]*>\s*)?(?:\$|€|£|¥|₹|₨|Rs\.?|PKR|INR|USD|EUR|GBP|CAD|AUD)\s*([\d,]+\.?\d*)\s*(?:</[^>]*>\s*)?</[^>]*>"#
         ).unwrap()
     });
-    if let Some(caps) = price_text_re.captures(html) {
-        let raw = caps.get(1)?.as_str().replace(',', "");
-        if let Ok(v) = raw.parse::<f64>() {
-            if v > 0.0 && v < 10_000_000.0 {
-                let curr_str = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let currency = normalize_currency_str(curr_str);
-                return Some((v, currency));
+    for caps in price_text_re.captures_iter(html) {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        if is_non_product_price_context(full) {
+            continue;
+        }
+        if let Some(m1) = caps.get(1) {
+            let raw = m1.as_str().replace(',', "");
+            if let Ok(v) = raw.parse::<f64>() {
+                if v > 0.0 && v < 10_000_000.0 {
+                    let currency = normalize_currency_str(full);
+                    return Some((v, currency));
+                }
             }
         }
     }
@@ -5661,9 +5705,6 @@ async fn handle_shopping(
     // enrichment pass derives its budget from the time actually left in the
     // shared 30s request budget instead of assuming a fresh full one.
     let shopping_started = std::time::Instant::now();
-    // Extract the query for the exact-model gate BEFORE params is moved into
-    // handle_search. The gate decides whether affiliate decoration runs at all.
-    let is_exact_model = params.q.as_deref().map(|q| is_exact_model_query(&q.to_lowercase(), &state.exact_model_config)).unwrap_or(false);
     // 1) Run the SAME /search pipeline (ranking, intent, merge, scoring).
     let (status, body) = handle_search(
         state.clone(),
@@ -5731,13 +5772,9 @@ async fn handle_shopping(
                 .await;
             }
             // ROADMAP item 3: strict post-rank affiliate decoration (never reorders).
-            // GATE: monetization is exact-model-only. Broad category queries
-            // ("best wireless earbuds under 50 dollars") must never receive
-            // affiliate links even on /shopping. The gate is data-driven —
-            // reuses the model-number regex, no hardcoded product lists.
-            if is_exact_model {
-                decorate_affiliate(arr, &state.affiliate_ctx);
-            }
+            // On /shopping, every store result is eligible (non-store/editorial/
+            // support pages are filtered out inside `decorate_affiliate` itself).
+            decorate_affiliate(arr, &state.affiliate_ctx);
             // ROADMAP item 5: read-only multi-merchant offer comparison built from the
             // already-attached `commerce` blocks. Never reorders/reselects results.
             let (comparisons, fallback_strip) = match value.get("results").and_then(|v| v.as_array()) {
@@ -5760,9 +5797,7 @@ async fn handle_shopping(
                     serde_json::to_value(&comparisons).unwrap_or(serde_json::Value::Null);
             }
             if let Some(mut strip) = fallback_strip {
-                if is_exact_model {
-                    decorate_affiliate(&mut strip, &state.affiliate_ctx);
-                }
+                decorate_affiliate(&mut strip, &state.affiliate_ctx);
                 let mut block = serde_json::json!({ "results": strip });
                 if !comparisons.is_empty() {
                     block["offer_comparisons"] =
@@ -6175,20 +6210,24 @@ impl AffiliateCtx {
         Self { networks, programs: vec![], network_meta: vec![] }
     }
 
+    fn is_network_configured(n: &AffiliateNetwork) -> bool {
+        if !n.enabled {
+            return false;
+        }
+        n.key_env
+            .as_ref()
+            .map(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
     /// Names (ids only, never values) of enabled networks whose key env var
-    /// is present — for the startup log line so operators can see at a glance
+    /// is non-empty — for the startup log line so operators can see at a glance
     /// which affiliate networks are actually live.
     fn enabled_network_names(&self) -> Vec<String> {
         self.networks
             .iter()
             .chain(self.programs.iter())
-            .filter(|n| {
-                n.enabled
-                    && n.key_env
-                        .as_ref()
-                        .map(|k| std::env::var(k).is_ok())
-                        .unwrap_or(false)
-            })
+            .filter(|n| Self::is_network_configured(n))
             .map(|n| n.id.clone())
             .collect()
     }
@@ -6196,13 +6235,7 @@ impl AffiliateCtx {
     /// The first enabled network that has its required key present in the env.
     /// Returns None when no network can be applied (=> `affiliate: null`).
     fn first_usable(&self) -> Option<&AffiliateNetwork> {
-        self.networks.iter().find(|n| {
-            n.enabled
-                && n.key_env
-                    .as_ref()
-                    .map(|k| std::env::var(k).is_ok())
-                    .unwrap_or(false)
-        })
+        self.networks.iter().find(|n| Self::is_network_configured(n))
     }
 
     /// Find the first enabled per-merchant program whose `host_suffix` matches
@@ -6223,11 +6256,7 @@ impl AffiliateCtx {
         // This ensures deterministic behavior regardless of vector order.
         let mut best: Option<&AffiliateNetwork> = None;
         for p in &self.programs {
-            if !p.enabled {
-                continue;
-            }
-            let has_key = p.key_env.as_ref().map(|k| std::env::var(k).is_ok()).unwrap_or(false);
-            if !has_key {
+            if !Self::is_network_configured(p) {
                 continue;
             }
             let matches = match &p.host_suffix {
@@ -6238,6 +6267,8 @@ impl AffiliateCtx {
                         false
                     } else if host == suffix {
                         true
+                    } else if suffix.contains('.') {
+                        host.ends_with(&format!(".{}", suffix))
                     } else {
                         host.split('.').any(|label| label == suffix)
                     }
@@ -6381,6 +6412,53 @@ fn render_affiliate_url(net: &AffiliateNetwork, dest_url: &str, subid: &str) -> 
 /// first usable catch-all network (from `affiliate.json`) — preserving the
 /// original single-network behaviour. This two-tier lookup is fully data-driven:
 /// adding a new merchant requires only editing `affiliate_programs.json`.
+#[derive(Deserialize, Default)]
+struct NonMerchantHostsFile {
+    #[serde(default)]
+    blocked_domains: Vec<String>,
+    #[serde(default)]
+    blocked_subdomain_prefixes: Vec<String>,
+}
+
+fn non_merchant_hosts() -> &'static NonMerchantHostsFile {
+    static CACHE: std::sync::OnceLock<NonMerchantHostsFile> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        for base in ["data/commerce", "/app/data/commerce", "./data/commerce"] {
+            let path = format!("{}/non_merchant_hosts.json", base);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<NonMerchantHostsFile>(&text) {
+                    return parsed;
+                }
+            }
+        }
+        NonMerchantHostsFile::default()
+    })
+}
+
+fn is_non_merchant_url(url: &str, title: &str) -> bool {
+    let host = url_host(url);
+    if host.is_empty() {
+        return true;
+    }
+    let cfg = non_merchant_hosts();
+    if cfg.blocked_domains.iter().any(|d| {
+        let d = d.trim().to_lowercase();
+        !d.is_empty() && (host == d || host.ends_with(&format!(".{}", d)))
+    }) {
+        return true;
+    }
+    if let Some(first_label) = host.split('.').next() {
+        if cfg
+            .blocked_subdomain_prefixes
+            .iter()
+            .any(|p| first_label == p.trim().to_lowercase())
+        {
+            return true;
+        }
+    }
+    is_editorial_or_review_page(url, title)
+}
+
 fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
     for r in results.iter_mut() {
         if !r.is_object() {
@@ -6393,6 +6471,10 @@ fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
             Some(u) if !u.is_empty() => u.to_string(),
             _ => continue,
         };
+        let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if is_non_merchant_url(&url, title) {
+            continue; // never wrap support, docs, news, editorial, or social pages
+        }
 
         // Two-tier lookup: per-merchant program first, then catch-all fallback.
         let net = ctx.match_program(&url).or_else(|| ctx.first_usable());
@@ -14328,31 +14410,59 @@ fn cache_key_geo_country(headers: &HeaderMap, state: &Arc<AppState>) -> Option<S
         .and_then(|g| g.country_code)
 }
 
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xfe00) != 0xfc00 // unique local fc00::/7
+                && (v6.segments()[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
 /// Extract the client IP from the proxy headers, purely.
 ///
-/// `x-forwarded-for` wins (first hop), then `cf-connecting-ip`,
-/// `true-client-ip`, and `x-real-ip`. Split out from `cache_key_geo_country`
-/// so the header precedence is unit-testable without constructing an `AppState`.
+/// `x-forwarded-for` wins (first public hop), then `cf-connecting-ip`,
+/// `true-client-ip`, and `x-real-ip`. Skipping private/loopback hops prevents
+/// internal reverse-proxy addresses (e.g. nginx `127.0.0.1` or Docker bridge
+/// IPs) from shadowing `CF-Connecting-IP`.
 fn client_ip_from_headers(headers: &HeaderMap) -> Option<IpAddr> {
-    headers
+    let from_xff = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next().map(|s| s.trim()))
-        .and_then(|ip| ip.parse().ok())
+        .and_then(|v| {
+            v.split(',')
+                .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                .find(|ip| is_public_ip(*ip))
+        });
+    from_xff
         .or_else(|| {
             headers.get("cf-connecting-ip")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|ip| ip.trim().parse().ok())
+                .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+                .filter(|ip| is_public_ip(*ip))
         })
         .or_else(|| {
             headers.get("true-client-ip")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|ip| ip.trim().parse().ok())
+                .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+                .filter(|ip| is_public_ip(*ip))
         })
         .or_else(|| {
             headers.get("x-real-ip")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|ip| ip.trim().parse().ok())
+                .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+                .filter(|ip| is_public_ip(*ip))
         })
 }
 
