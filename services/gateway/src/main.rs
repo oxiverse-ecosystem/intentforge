@@ -23231,9 +23231,31 @@ async fn handle_search_fast(
     if is_fast_commercial && is_india_geo {
         results.retain(keep_in_merged_offer);
     }
+    // Model-exactness filter so /search/fast does not surface wrong-model pages
+    // from the local index (mirrors the /search post-calibration cap).
+    let fast_model_cs = query_model_constraints(&q);
+    if !fast_model_cs.is_empty() {
+        let filtered: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let tt = model_tokenize(&r.title);
+                fast_model_cs
+                    .iter()
+                    .all(|c| title_model_satisfies(&tt, c) != Some(false))
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            results = filtered;
+        }
+    }
     results.truncate(limit);
+    let fast_intent = fallback_intent(&q);
     let mut response = serde_json::json!({
         "source": "local",
+        "intent": fast_intent.intent,
+        "category": parent_category(&fast_intent.intent),
+        "confidence": fast_intent.confidence,
         "results": results,
         "count": results.len(),
     });
