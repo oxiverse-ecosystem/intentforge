@@ -18913,13 +18913,31 @@ async fn handle_search(
     let has_contrastive_negatives = !intent.structured_constraints.negative.is_empty()
         && query_is_contrastive(&q);
 
+    // Forum-gap fix: comparison/product queries add a "reddit" expansion, but the
+    // retry below only fired when the initial set was small (<8). A healthy base
+    // result set therefore skipped the expansion entirely and returned zero
+    // community/forum sources. Fire the reddit variation whenever the graded
+    // results contain no forum/community host.
+    let has_forum_results = web_results.iter().any(|r| {
+        let h = url_host(&r.url);
+        ["reddit.com", "quora.com", "xda-developers.com"].iter().any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+            || h.split('.').any(|label| label == "forum" || label == "forums")
+    });
+    let has_forum_expansion = expanded_queries
+        .iter()
+        .skip(1)
+        .any(|e| e.to_lowercase().contains("reddit"));
+    let needs_forum_expansion = has_forum_expansion && !has_forum_results;
+
     // Count-based retry (no relevance needed yet — fires before Invidious/news/image)
-    if (needs_more_results || has_contrastive_negatives) && expanded_queries.len() > 1 && !searx_base_urls.is_empty() {
+    if (needs_more_results || has_contrastive_negatives || needs_forum_expansion) && expanded_queries.len() > 1 && !searx_base_urls.is_empty() {
         let mut retry_futs = Vec::new();
         let retry_timeout = Duration::from_secs(4); // shorter than initial 5s
         let max_variations: usize = if only_negative || !intent.structured_constraints.negative.is_empty() { 6 } else { 3 };
+        let forum_only = needs_forum_expansion && !needs_more_results && !has_contrastive_negatives;
         for (eq_idx, eq) in expanded_queries.iter().enumerate().skip(1) {
             if eq_idx > max_variations { break; }
+            if forum_only && !eq.to_lowercase().contains("reddit") { continue; }
             let clean_eq = preprocess_searxng_query(eq);
             if clean_eq.to_lowercase() == q.to_lowercase() { continue; } // skip duplicate
             for (inst_idx, base_url) in searx_base_urls.iter().enumerate() {
@@ -18931,7 +18949,7 @@ async fn handle_search(
                 // VPN) rather than by its position in the warmth-sorted list, so
                 // this guard can never end up skipping the VPN path and sending
                 // the fast retry through Tor instead.
-                if !only_negative && intent.structured_constraints.negative.is_empty() && retry_key != "searxng0" { continue; }
+                if !only_negative && intent.structured_constraints.negative.is_empty() && retry_key != "searxng0" && !needs_forum_expansion { continue; }
                 if circuit_ref.is_open(&retry_key) { continue; }
                 let retry_url = searxng_url_with_geo(base_url, &clean_eq, geo_location.as_ref(), lang);
                 let client = client.clone();
@@ -18975,15 +18993,19 @@ async fn handle_search(
         if !retry_futs.is_empty() {
             let elapsed = search_start.elapsed();
             let limit = Duration::from_millis(3200); // keep total /search latency < 4s
-            // Allow contrastive-negative retries to bypass the elapsed-time skip (they
-            // are critical for "alternative to X" queries and get a bounded 1s budget),
-            // but still enforce the deadline for ordinary count-based retries.
-            if elapsed >= limit && !has_contrastive_negatives {
+            // Allow contrastive-negative and forum-gap retries to bypass the elapsed-time
+            // skip (they get a bounded budget), but still enforce the deadline for
+            // ordinary count-based retries.
+            if elapsed >= limit && !has_contrastive_negatives && !needs_forum_expansion {
                 tracing::warn!("Retry skipped: elapsed time ({:?}) already exceeds target deadline ({:?})", elapsed, limit);
             } else {
                 let retry_budget = if elapsed >= limit {
-                    // Contrastive-negative bypass: grant a bounded 1s budget
-                    Duration::from_secs(1)
+                    if needs_forum_expansion {
+                        Duration::from_millis(1200)
+                    } else {
+                        // Contrastive-negative bypass: grant a bounded 1s budget
+                        Duration::from_secs(1)
+                    }
                 } else {
                     limit - elapsed
                 };
