@@ -616,6 +616,137 @@ fn is_exact_model_query(q_lower: &str, cfg: &ExactModelConfig) -> bool {
     cfg.has_exact_model(q_lower)
 }
 
+// ─── Model-exactness gate ───────────────────────────────────────────────
+// A query that names a brand+model ("pixel 9", "iphone 15 pro") must not rank
+// pages about a DIFFERENT model of the same brand ("pixel 9 pro", "pixel 10
+// pro xl", "iphone 13 pro") just because the brand token and the model digit
+// appear somewhere on the page. These helpers parse (brand, number, variant)
+// constraints from the query and check the result title token-wise.
+#[derive(Clone, Debug, PartialEq)]
+struct ModelConstraint {
+    /// Lowercased brand token (e.g. "pixel"). Empty when the query only gave a
+    /// model token such as "s24" (letters+digits).
+    brand: String,
+    /// The model token as written ("9" or "s24").
+    raw_token: String,
+    /// Digits only ("9" / "24").
+    number: String,
+    /// Variant word that immediately follows the number in the query
+    /// ("pro", "ultra"), when present.
+    variant: Option<String>,
+}
+
+fn model_variant_words() -> &'static [&'static str] {
+    &["pro", "max", "plus", "ultra", "xl", "lite", "mini", "fe", "se", "slim", "prime", "air", "edge"]
+}
+
+fn model_tokenize(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+fn model_digits(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+fn is_model_token(s: &str) -> bool {
+    let d = s.chars().filter(|c| c.is_ascii_digit()).count();
+    let a = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    d >= 1 && d <= 4 && a <= 4 && s.len() <= 8
+}
+
+fn model_brand_lexicon() -> &'static Vec<String> {
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| ExactModelConfig::load().brands)
+}
+
+/// Extract the (brand, model number, variant) constraints a query makes.
+/// Pure and data-driven: brands come from exact_model_brands.json.
+fn query_model_constraints(query: &str) -> Vec<ModelConstraint> {
+    let toks = model_tokenize(query);
+    let brands = model_brand_lexicon();
+    let mut out: Vec<ModelConstraint> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let t = &toks[i];
+        if brands.iter().any(|b| b == t) {
+            let mut j = i + 1;
+            while j < toks.len() && j <= i + 2 {
+                let n = &toks[j];
+                if n == "vs" || n == "versus" || n == "or" { break; }
+                if is_model_token(n) {
+                    let number = model_digits(n);
+                    if !number.is_empty() {
+                        let variant = toks.get(j + 1)
+                            .filter(|v| model_variant_words().contains(&v.as_str()))
+                            .cloned();
+                        out.push(ModelConstraint {
+                            brand: t.clone(),
+                            raw_token: n.clone(),
+                            number,
+                            variant,
+                        });
+                        i = j;
+                    }
+                    break;
+                }
+                if n.chars().all(|c| c.is_ascii_alphabetic()) { j += 1; } else { break; }
+            }
+        } else if is_model_token(t)
+            && t.chars().any(|c| c.is_ascii_digit())
+            && t.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            out.push(ModelConstraint {
+                brand: String::new(),
+                raw_token: t.clone(),
+                number: model_digits(t),
+                variant: None,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+/// True when the result title satisfies this brand+model constraint: the
+/// brand appears with the requested number adjacent (and the variant matches).
+/// Returns None when the title does not mention the brand at all (not evidence
+/// of a mismatch).
+fn title_model_satisfies(title_tokens: &[String], c: &ModelConstraint) -> Option<bool> {
+    if c.brand.is_empty() {
+        let present = title_tokens.iter().any(|t| t == &c.raw_token);
+        return Some(present);
+    }
+    let mut saw_brand = false;
+    for (i, tok) in title_tokens.iter().enumerate() {
+        if tok != &c.brand { continue; }
+        saw_brand = true;
+        for j in (i + 1)..(i + 3).min(title_tokens.len()) {
+            let tj = &title_tokens[j];
+            if model_digits(tj) == c.number && tj.chars().any(|ch| ch.is_ascii_digit()) {
+                let next = title_tokens.get(j + 1).map(|s| s.as_str());
+                let variant_ok = match (&c.variant, next) {
+                    (Some(v), Some(tv)) => tv == v,
+                    (None, Some(tv)) => !model_variant_words().contains(&tv),
+                    (None, None) => true,
+                    (Some(_), None) => false,
+                };
+                return Some(variant_ok);
+            }
+        }
+    }
+    if saw_brand && !c.number.is_empty() {
+        // The brand is named but with a different model (or none) — but only
+        // treat "brand present, requested model absent" as a mismatch when the
+        // query's number is not present anywhere in the title at all.
+        let number_anywhere = title_tokens.iter().any(|t| model_digits(t) == c.number);
+        return Some(number_anywhere);
+    }
+    None
+}
+
 fn has_price_signal(title_lower: &str, content_lower: &str) -> bool {
     static RS_REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let rs_re = RS_REGEX.get_or_init(|| regex::Regex::new(r"(?i)\b(rs\.?|rupee|rupees|inr)\b|₹").unwrap());
@@ -11358,6 +11489,7 @@ fn merge_local_and_web(
     // Explicit query location? (user named a place) — gates the cross-location
     // mismatch penalty so IP-derived geo never penalises different-city pages.
     let geo_is_explicit = detect_explicit_location(query).is_some();
+    let model_constraints = query_model_constraints(query);
 
     // How many of the merged web results actually carry a detectable price. The
     // price-aware ranking block below only demotes price-less results when at
@@ -14294,37 +14426,29 @@ fn merge_local_and_web(
                 }
             }
 
-            // (d) Numeric model-version mismatch cap (e.g. "iphone 16" query vs "iPhone 15" title).
-            // When the query pairs a non-numeric term with a short model integer (1..=999),
-            // demote results whose title names a different model integer next to that term
-            // without mentioning the requested model integer.
-            {
-                let q_nums: Vec<&str> = query.split_whitespace()
-                    .filter(|t| !t.is_empty() && t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit()))
-                    .collect();
-                let q_alpha: Vec<String> = query.split_whitespace()
-                    .filter(|t| t.len() >= 3 && t.chars().all(|c| c.is_ascii_alphabetic()))
-                    .map(|t| t.to_lowercase())
-                    .collect();
-                if !q_nums.is_empty() && !q_alpha.is_empty() {
-                    let has_requested_num = q_nums.iter().any(|n| {
-                        rl.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n)
-                            || cl.split(|c: char| !c.is_alphanumeric()).any(|w| w == *n)
-                    });
-                    if !has_requested_num {
-                        let has_brand_in_title = q_alpha.iter().any(|a| rl.contains(a.as_str()));
-                        let has_conflicting_num_in_title = rl.split(|c: char| !c.is_alphanumeric())
-                            .any(|w| !w.is_empty() && w.len() <= 3 && w.chars().all(|c| c.is_ascii_digit()) && !q_nums.contains(&w));
-                        if has_brand_in_title && has_conflicting_num_in_title && r.score > weak_cap {
-                            let model_cap = weak_cap * 0.8;
-                            tracing::info!(
-                                "POST-CAL MODEL-MISMATCH CAP -> {:.4}: '{}' (missing {:?} in title/snippet)",
-                                model_cap, r.url.chars().take(60).collect::<String>(), q_nums
-                            );
-                            r.post_cal_cap = Some(model_cap);
-                            r.score = model_cap;
-                        }
+            // (d) Brand+model exactness cap. The old rule only fired when the
+            // requested digit was absent from title+snippet, so a comparison page
+            // naming "Pixel 9 Pro" satisfied a "pixel 9" query via substring, and
+            // "s24"-style model tokens were ignored entirely. Now: parse the
+            // query's (brand, number, variant) constraints up front and demote
+            // any result whose TITLE names the brand with a different model (or a
+            // different variant).
+            if !model_constraints.is_empty() {
+                let title_toks = model_tokenize(&r.title);
+                let mut mismatch = false;
+                for c in &model_constraints {
+                    if title_model_satisfies(&title_toks, c) == Some(false) {
+                        mismatch = true;
                     }
+                }
+                if mismatch && r.score > weak_cap {
+                    let model_cap = weak_cap * 0.8;
+                    tracing::info!(
+                        "POST-CAL MODEL-MISMATCH CAP -> {:.4}: '{}' violates {:?} (query model constraints)",
+                        model_cap, r.url.chars().take(60).collect::<String>(), model_constraints
+                    );
+                    r.post_cal_cap = Some(model_cap);
+                    r.score = model_cap;
                 }
             }
         }
@@ -28992,5 +29116,39 @@ mod video_ranking_tests {
         value = apply_media_limit(value, effective_media_limit(None, VIDEOS_DEFAULT_LIMIT));
         assert_eq!(value["count"], 20);
         assert_eq!(value["results"].as_array().unwrap().len(), 20);
+    }
+}
+
+#[cfg(test)]
+mod model_exactness_tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<String> { model_tokenize(s) }
+
+    #[test]
+    fn parses_brand_model_constraints() {
+        let cs = query_model_constraints("iphone vs pixel 9");
+        assert!(cs.iter().any(|c| c.brand == "pixel" && c.number == "9" && c.variant.is_none()));
+        let cs = query_model_constraints("iphone 15 pro");
+        assert!(cs.iter().any(|c| c.brand == "iphone" && c.number == "15" && c.variant.as_deref() == Some("pro")));
+        let cs = query_model_constraints("oneplus vs s24");
+        assert!(cs.iter().any(|c| c.brand.is_empty() && c.raw_token == "s24" && c.number == "24"));
+    }
+
+    #[test]
+    fn wrong_model_titles_are_rejected() {
+        let cs = query_model_constraints("iphone vs pixel 9");
+        let c = cs.iter().find(|c| c.brand == "pixel").unwrap();
+        assert_eq!(title_model_satisfies(&toks("Google Pixel 9 vs Apple iPhone 15"), c), Some(true));
+        assert_eq!(title_model_satisfies(&toks("Google Pixel 10 Pro XL vs Apple iPhone 15 Pro"), c), Some(false));
+        assert_eq!(title_model_satisfies(&toks("Google Pixel 9 Pro vs Apple iPhone 15 Pro"), c), Some(false));
+    }
+
+    #[test]
+    fn raw_model_token_titles_are_checked() {
+        let cs = query_model_constraints("oneplus vs s24");
+        let c = cs.iter().find(|c| c.raw_token == "s24").unwrap();
+        assert_eq!(title_model_satisfies(&toks("Samsung Galaxy S24 Ultra review"), c), Some(true));
+        assert_eq!(title_model_satisfies(&toks("Samsung Galaxy A37 review"), c), Some(false));
     }
 }
