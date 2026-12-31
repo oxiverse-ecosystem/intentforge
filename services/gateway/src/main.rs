@@ -4024,8 +4024,38 @@ fn offer_key_from_result(r: &serde_json::Value) -> Option<(String, String, Optio
     match (gtin, sku) {
         (Some(g), _) => Some((g, "gtin".to_string(), observed)),
         (None, Some(s)) => Some((s, "sku".to_string(), observed)),
-        (None, None) => None,
+        (None, None) => {
+            // No structured identifier on the page: fall back to an EXACT
+            // normalized-title match so identical products across merchants can
+            // still be compared without guessing.
+            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            title_offer_key(title).map(|k| (k, "title".to_string(), observed))
+        }
     }
+}
+
+/// Normalized product-identity key derived from a result title when the page
+/// exposes no gtin/sku. Strips store/marketing noise tokens and only returns a
+/// key when enough distinctive tokens remain (exact-match grouping only).
+fn title_offer_key(title: &str) -> Option<String> {
+    const NOISE: &[&str] = &[
+        "buy", "online", "india", "best", "price", "prices", "sale", "new",
+        "original", "genuine", "official", "free", "delivery", "amazon",
+        "flipkart", "myntra", "ajio", "the", "for", "with", "and", "of", "in",
+        "on", "at", "to", "by", "from", "shop", "store", "art", "mr", "mrs",
+        "men", "women", "mens", "womens",
+    ];
+    let toks: Vec<String> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() >= 2 && !NOISE.contains(&w.as_str()))
+        .collect();
+    if toks.len() < 2 {
+        return None;
+    }
+    let key = toks.join(" ");
+    if key.len() < 8 { None } else { Some(key) }
 }
 
 /// Build merchant-offer comparisons from already-ranked, already-enriched results.
@@ -5928,6 +5958,11 @@ fn is_commercial_intent(
     // never a standalone replacement. The keywords are data-driven (loaded
     // from data/commerce/signals.json), not hardcoded in the classifier.
     if signals.has_transactional_keyword(query) {
+        return true;
+    }
+    // A retail product/brand noun ("wireless earbuds", "boat airdopes", "nike")
+    // is itself a shopping signal on a product query.
+    if signals.has_product_keyword(query) {
         return true;
     }
     false
