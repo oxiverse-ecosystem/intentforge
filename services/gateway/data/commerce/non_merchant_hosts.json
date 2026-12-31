@@ -72,7 +72,21 @@
     "iphoneincanada.ca",
     "igeeksblog.com",
     "runnersworld.com",
-    "gotechguide.com"
+    "gotechguide.com",
+    "apps.apple.com",
+    "play.google.com",
+    "coursera.org",
+    "udemy.com",
+    "edx.org",
+    "khanacademy.org",
+    "runrepeat.com",
+    "comparzone.com",
+    "nanoreview.net",
+    "versus.com",
+    "mashable.com",
+    "digitaltrends.com",
+    "pcguide.com",
+    "kimovil.com"
   ],
   "blocked_path_segments": [
     "/compare",

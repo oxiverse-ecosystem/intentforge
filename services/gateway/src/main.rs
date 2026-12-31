@@ -6704,7 +6704,7 @@ fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
         if !r.is_object() {
             continue;
         }
-        if r.get("affiliate").is_some() {
+        if r.get("affiliate").map(|v| !v.is_null()).unwrap_or(false) {
             continue; // idempotent: never double-wrap
         }
         let url = match r.get("url").and_then(|v| v.as_str()) {
@@ -6714,6 +6714,22 @@ fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
         let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
         if is_non_merchant_url(&url, title) {
             continue; // never wrap support, docs, news, editorial, or social pages
+        }
+
+        // Already an Admitad tracking link (e.g. from ingested Admitad product feeds):
+        // disclose directly as Admitad without double-wrapping in Sovrn.
+        let host_l = url_host(&url);
+        if host_l == "ntzgd.com"
+            || host_l.ends_with(".ntzgd.com")
+            || host_l == "ad.admitad.com"
+            || host_l == "fas.st"
+        {
+            let mut block = serde_json::Map::new();
+            block.insert("network".to_string(), serde_json::Value::String("Admitad".to_string()));
+            block.insert("url".to_string(), serde_json::Value::String(url.clone()));
+            block.insert("disclosed".to_string(), serde_json::Value::Bool(true));
+            r["affiliate"] = serde_json::Value::Object(block);
+            continue;
         }
 
         // Two-tier lookup: per-merchant program first, then catch-all fallback.
@@ -16922,7 +16938,14 @@ async fn handle_search(
                     snapshot_id: Some(id.to_string()),
                     ..Default::default()
                 };
-                return (axum::http::StatusCode::OK, Json(serde_json::to_value(response).unwrap_or_default()));
+                let mut val = serde_json::to_value(response).unwrap_or_default();
+                let is_comm = is_exact_model_query(&q_cleaned_spelling.to_lowercase(), &state.exact_model_config)
+                    || state.commerce_signals.has_transactional_keyword(&q_cleaned_spelling)
+                    || state.commerce_signals.has_product_keyword(&q_cleaned_spelling);
+                if let Some(arr) = val.get_mut("results").and_then(|r| r.as_array_mut()) {
+                    decorate_search_results(arr, is_comm, &state.affiliate_ctx);
+                }
+                return (axum::http::StatusCode::OK, Json(val));
             }
         }
         tracing::debug!("Snapshot {} missing or expired; running a fresh search", id);
@@ -17043,7 +17066,14 @@ async fn handle_search(
                 if leader_failed {
                     tracing::warn!("DEDUP: leader failed/empty (timeout or upstream error); re-executing independently instead of inheriting its failure");
                 } else {
-                    let value: serde_json::Value = serde_json::from_str(&response_json).unwrap_or(serde_json::json!({}));
+                    let mut value: serde_json::Value = serde_json::from_str(&response_json).unwrap_or(serde_json::json!({}));
+                    let is_comm = value.get("intent").and_then(|v| v.as_str()) == Some("transactional")
+                        || is_exact_model_query(&q_cleaned_spelling.to_lowercase(), &state.exact_model_config)
+                        || state.commerce_signals.has_transactional_keyword(&q_cleaned_spelling)
+                        || state.commerce_signals.has_product_keyword(&q_cleaned_spelling);
+                    if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
+                        decorate_search_results(arr, is_comm, &state.affiliate_ctx);
+                    }
                     return (axum::http::StatusCode::OK, Json(value));
                 }
             }
