@@ -5773,6 +5773,11 @@ async fn handle_shopping(
     // shopping block, so `results` arrives here WITHOUT commerce and we must
     // copy it back.
     let shopping_value = value.get("shopping").cloned();
+    let geo_cc_owned = value
+        .pointer("/geo_location/country_code")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut shopping_filtered_count: Option<usize> = None;
 
     let results_attached = match value.get_mut("results").and_then(|v| v.as_array_mut()) {
         Some(arr) => {
@@ -5826,6 +5831,36 @@ async fn handle_shopping(
                 )
                 .await;
             }
+            // On /shopping, when geo == "IN", drop priced non-INR rows (e.g. foreign
+            // USD/EUR/CAD WDC boutiques or .pk PKR pages) while keeping INR-priced
+            // rows and unpriced merchant/web pages (fail-open if all would be dropped).
+            let keep_in_shopping = |r: &serde_json::Value| -> bool {
+                let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if url_host(url).ends_with(".pk") {
+                    return false;
+                }
+                let has_price = r.pointer("/commerce/data/price").is_some()
+                    || r.get("price").map(|v| !v.is_null()).unwrap_or(false);
+                if !has_price {
+                    return true;
+                }
+                let curr = r
+                    .pointer("/commerce/data/currency")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| r.get("currency").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_uppercase();
+                curr.is_empty() || curr == "INR"
+            };
+            if geo_cc_owned
+                .as_deref()
+                .map(|c| c.eq_ignore_ascii_case("in"))
+                .unwrap_or(false)
+                && arr.iter().any(keep_in_shopping)
+            {
+                arr.retain(keep_in_shopping);
+                shopping_filtered_count = Some(arr.len());
+            }
             // ROADMAP item 3: strict post-rank affiliate decoration (never reorders).
             // On /shopping, every store result is eligible (non-store/editorial/
             // support pages are filtered out inside `decorate_affiliate` itself).
@@ -5838,9 +5873,8 @@ async fn handle_shopping(
                     let needs_strip = value
                         .get("shopping")
                         .map_or(true, |v| v.is_null() || v.get("results").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()));
-                    let geo_cc = value.pointer("/geo_location/country_code").and_then(|v| v.as_str());
                     let strip = if needs_strip {
-                        select_shopping_strip_for_geo(arr_ref, state.commerce_config.mainpath_top_n, geo_cc)
+                        select_shopping_strip_for_geo(arr_ref, state.commerce_config.mainpath_top_n, geo_cc_owned.as_deref())
                     } else {
                         None
                     };
@@ -5870,6 +5904,10 @@ async fn handle_shopping(
     // 3) Non-200 / empty → pass through untouched; otherwise return the enriched JSON.
     if !results_attached {
         return (status, body);
+    }
+    if let Some(cnt) = shopping_filtered_count {
+        value["results_after_filter"] = serde_json::json!(cnt);
+        value["total"] = serde_json::json!(cnt);
     }
     (status, Json(value))
 }
