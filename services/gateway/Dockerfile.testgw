@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/li
 COPY Cargo.toml ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs
 RUN cargo build --release
+COPY data ./data
 COPY src ./src
 RUN touch src/main.rs && cargo test -p gateway --no-run 2>&1 | tail -5
 RUN touch src/main.rs && cargo test -p gateway 2>&1 | tail -60

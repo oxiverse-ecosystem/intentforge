@@ -105,3 +105,5 @@ build/
 # Local affiliate-network research candidates (owner: mixing decided later;
 # keep the candidate pool out of the tracked tree until shortlisted)
 /docs/research/affiliate-networks-candidates.md
+
+services/intent-engine/config/.embed_cache.json
