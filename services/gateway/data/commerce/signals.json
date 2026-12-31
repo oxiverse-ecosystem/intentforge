@@ -5,5 +5,13 @@
     "buy", "price", "pricing", "cheap", "cheapest", "purchase", "shop",
     "discount", "coupon", "deal", "deals", "offer", "sale", "order", "pay",
     "budget", "cost", "worth", "value", "refurbished", "under", "store"
+  ],
+  "product_keywords": [
+    "earbuds", "headphones", "headset", "shoes", "sneakers", "jeans", "kurta",
+    "kurtas", "shirt", "tshirt", "t-shirt", "laptop", "laptops", "smartphone",
+    "smartphones", "tablet", "smartwatch", "watch", "monitor", "camera",
+    "speaker", "speakers", "nike", "adidas", "puma", "reebok", "samsung",
+    "oneplus", "sony", "jbl", "bose", "realme", "xiaomi", "redmi", "iqoo",
+    "vivo", "oppo", "boat"
   ]
 }

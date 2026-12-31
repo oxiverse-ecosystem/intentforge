@@ -14389,6 +14389,10 @@ struct CommerceSignals {
     /// matches against the query. This is a SUPPLEMENT to the intent engine's
     /// label/distribution — never a standalone classifier.
     transactional_keywords: Vec<String>,
+    /// Product category and consumer-brand keywords (loaded from signals.json)
+    /// used only to rescue low-confidence informational queries that lack any
+    /// informational/how-to/comparison markers.
+    product_keywords: Vec<String>,
 }
 
 impl Default for CommerceSignals {
@@ -14403,6 +14407,7 @@ impl Default for CommerceSignals {
             .into_iter()
             .map(String::from)
             .collect(),
+            product_keywords: Vec::new(),
         }
     }
 }
@@ -14425,6 +14430,16 @@ impl CommerceSignals {
                             sig.transactional_keywords = loaded;
                         }
                     }
+                    if let Some(pk) = v.get("product_keywords").and_then(|x| x.as_array()) {
+                        let loaded: Vec<String> = pk
+                            .iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !loaded.is_empty() {
+                            sig.product_keywords = loaded;
+                        }
+                    }
                 }
                 break;
             }
@@ -14432,17 +14447,12 @@ impl CommerceSignals {
         sig
     }
 
-    /// True when the query contains any transactional keyword as a WHOLE WORD.
-    /// This is a weak signal — it supplements the intent engine's label /
-    /// distribution, never replaces it. Returns false for empty queries.
-    fn has_transactional_keyword(&self, query: &str) -> bool {
-        if self.transactional_keywords.is_empty() || query.is_empty() {
+    fn has_whole_word_in_list(list: &[String], query: &str) -> bool {
+        if list.is_empty() || query.is_empty() {
             return false;
         }
         let q_lower = query.to_lowercase();
-        self.transactional_keywords.iter().any(|kw| {
-            // Whole-word match: the keyword must be bounded by non-alphanumeric
-            // characters (or string start/end) on both sides.
+        list.iter().any(|kw| {
             let mut start = 0;
             while let Some(pos) = q_lower[start..].find(kw) {
                 let abs_pos = start + pos;
@@ -14458,6 +14468,18 @@ impl CommerceSignals {
             }
             false
         })
+    }
+
+    /// True when the query contains any transactional keyword as a WHOLE WORD.
+    /// This is a weak signal — it supplements the intent engine's label /
+    /// distribution, never replaces it. Returns false for empty queries.
+    fn has_transactional_keyword(&self, query: &str) -> bool {
+        Self::has_whole_word_in_list(&self.transactional_keywords, query)
+    }
+
+    /// True when the query contains any configured product/brand keyword as a WHOLE WORD.
+    fn has_product_keyword(&self, query: &str) -> bool {
+        Self::has_whole_word_in_list(&self.product_keywords, query)
     }
 }
 
@@ -18167,9 +18189,11 @@ async fn handle_search(
 
     // ─── Rule-based intent overrides (shared with /intent, see below) ───
     apply_search_intent_overrides(&mut intent, &q, &state.exact_model_config);
-    // Data-driven merchant-brand override: if a low-confidence informational
+    // Data-driven merchant/product override: if a low-confidence informational
     // query names a configured affiliate merchant (e.g. "ajio jeans", "myntra
-    // kurta"), treat it as transactional so it gets commerce ranking and avoids
+    // kurta") OR a retail product/brand keyword (e.g. "wireless earbuds",
+    // "nike running shoes") without informational/review/comparison markers,
+    // treat it as transactional so it gets commerce ranking and avoids
     // "explained"/"what is" expansions.
     if intent.intent == "informational" && intent.confidence < 0.50 {
         let ql = q.to_lowercase();
@@ -18179,7 +18203,15 @@ async fn handle_search(
             || ql.starts_with("who ")
             || ql.starts_with("when ")
             || ql.starts_with("where ");
-        if !is_question {
+        let has_info_marker = [
+            "tutorial", "docs", "guide", "explained", "overview", "wiki",
+            "definition", "meaning", "paper", "arxiv", "code", "syntax",
+            "error", "review", "reviews", "vs", "versus", "compare",
+            "comparison", "history", "specs", "specification",
+        ]
+        .iter()
+        .any(|m| q_has_word(&ql, m));
+        if !is_question && !has_info_marker {
             let matches_merchant = state.affiliate_ctx.programs.iter().any(|p| {
                 p.enabled
                     && p.host_suffix
@@ -18188,9 +18220,10 @@ async fn handle_search(
                         .map(|brand| brand.len() >= 3 && q_has_word(&ql, brand))
                         .unwrap_or(false)
             });
-            if matches_merchant {
+            let matches_product = state.commerce_signals.has_product_keyword(&ql);
+            if matches_merchant || matches_product {
                 tracing::info!(
-                    "INTENT OVERRIDE (MERCHANT): '{}' was '{}' (conf={:.3}) -> transactional",
+                    "INTENT OVERRIDE (COMMERCE): '{}' was '{}' (conf={:.3}) -> transactional",
                     q, intent.intent, intent.confidence
                 );
                 intent.intent = "transactional".to_string();
@@ -18354,7 +18387,9 @@ async fn handle_search(
     tracing::info!(target:"expansion.debug", expanded=?expanded_queries.iter().take(3).collect::<Vec<_>>(), query=%q, "primary expanded queries");
 
     // FIX-IF-03: Inject numeric-constraint relaxation into expanded_queries.
-    if has_numeric_constraint(&q) {
+    // Skip for comparison queries so model numbers ("iphone 15 vs pixel 8")
+    // are not stripped into "iphone vs pixel".
+    if intent.intent != "comparison" && has_numeric_constraint(&q) {
         if let Some(relaxed) = numeric_constraint_relaxation(&q) {
             let relaxed_clean = preprocess_searxng_query(&relaxed);
             if !relaxed_clean.is_empty() && !expanded_queries.iter().any(|eq| preprocess_searxng_query(eq) == relaxed_clean) {
@@ -18597,7 +18632,7 @@ async fn handle_search(
     // fire ALL variations on ALL instances in parallel and race them with select_all.
     // This turns sequential (3 × 3s = 9s worst) into parallel (2s flat).
     let total_results = web_results.len();
-    let expected_min = if only_negative { 5 } else { 8 };
+    let expected_min = 5;
     let needs_more_results = total_results < expected_min || (only_negative && searx_base_urls.len() > 1);
 
     // DEFECT C fix (real root cause): for contrastive negative queries

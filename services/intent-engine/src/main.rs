@@ -860,7 +860,36 @@ fn extract_constraints(query: &str) -> Constraints {
     }
 
     // ── Phase 1c: Extract Comparison entities ──
-    // "better than X" → X is a Comparison (benchmark against X)
+    // 1) "A vs B", "A versus B", "A or B" → extract both sides as Comparison entities
+    //    preserving model numbers (e.g. "iphone 15", "pixel 8", "samsung s24").
+    for sep in [" vs. ", " vs ", " versus ", " or "] {
+        if q_lower.contains(sep) {
+            let parts: Vec<&str> = q_lower
+                .split(sep)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() > 1)
+                .collect();
+            if parts.len() >= 2 && parts.len() <= 4 {
+                for part in parts {
+                    let clean_part = part
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_string();
+                    if clean_part.len() > 1 && !entities.iter().any(|e| e.text == clean_part) {
+                        entities.push(QueryEntity {
+                            text: clean_part.clone(),
+                            role: EntityRole::Comparison,
+                        });
+                    }
+                    if clean_part.len() > 1 && !positive.contains(&clean_part) {
+                        positive.push(clean_part);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 2) "better than X" → X is a Comparison (benchmark against X)
     for marker in &comparison_markers {
         let mut search_from = 0;
         while let Some(pos) = q_lower[search_from..].find(marker) {
@@ -2480,8 +2509,11 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
             }
         }
         "comparison" => {
-            if q_lower.contains(" vs ") || q_lower.contains(" versus ") {
-                let replaced = q_lower.replace(" versus ", " vs ");
+            if q_lower.contains(" vs ") || q_lower.contains(" versus ") || q_lower.contains(" or ") {
+                let replaced = q_lower
+                    .replace(" versus ", " vs ")
+                    .replace(" vs. ", " vs ")
+                    .replace(" or ", " vs ");
                 let parts: Vec<&str> = replaced.split(" vs ").map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
                 if parts.len() == 2 {
                     let (a, b) = (parts[0], parts[1]);
@@ -2489,6 +2521,7 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                     let b_d = disambiguate_comparison_entity(b, &q_lower);
                     expansions.push(format!("{} {} comparison", a_d, b_d));
                     expansions.push(format!("{} compared to {}", a_d, b_d));
+                    expansions.push(format!("{} vs {} reddit", a_d, b_d));
                     if let Some(year) = extract_year(&q_lower) {
                         expansions.push(format!("{} vs {} {}", a_d, b_d, year));
                     }
