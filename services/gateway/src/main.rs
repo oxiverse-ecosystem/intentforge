@@ -14751,6 +14751,14 @@ impl CommerceSignals {
 
 }
 
+/// Bounds how many SearXNG fan-outs can run concurrently. A burst of parallel
+/// /shopping or /search requests queues on this instead of overwhelming the
+/// upstream instances into timeouts and retries.
+fn searx_fanout_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(8))
+}
+
 struct AppState {
     circuit: CircuitBreaker,
     cache: SearchCache,
@@ -18219,7 +18227,14 @@ async fn handle_search(
             } else {
                 Duration::from_millis(2400)
             };
-            match tokio::time::timeout(join_deadline, searx_fut_with_timeout).await {
+            // Cap concurrent upstream fan-outs: a burst of parallel /shopping or
+            // /search calls must queue here instead of stampeding SearXNG into
+            // timeouts and retries (which is what drove 26 concurrent calls to
+            // 5.7-12.5s).
+            let fanout_permit = searx_fanout_semaphore().acquire().await.ok();
+            let fanout_outcome = tokio::time::timeout(join_deadline, searx_fut_with_timeout).await;
+            drop(fanout_permit);
+            match fanout_outcome {
                 Ok(res) => {
                     if res.is_empty() {
                         let mut guard = partial_collector_ref.lock().unwrap();
