@@ -2422,6 +2422,24 @@ fn disambiguate_comparison_entity(entity: &str, q_lower: &str) -> String {
     e_trim.to_string()
 }
 
+/// Consumer brands whose name collides with a common English word ("noise",
+/// "boat", ...). Returns a brand-qualified expansion for the entity, or None
+/// when no collision exists.
+fn ambiguous_brand_qualify(entity: &str) -> Option<String> {
+    let first = entity
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let table: &[&str] = &["noise", "boat"];
+    if table.iter().any(|b| *b == first) {
+        Some(format!("{} brand", entity.trim()))
+    } else {
+        None
+    }
+}
+
 fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, constraints: &Constraints) -> Vec<String> {
     let q = query.trim();
     let q_lower = q.to_lowercase();
@@ -2522,6 +2540,18 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                     expansions.push(format!("{} {} comparison", a_d, b_d));
                     expansions.push(format!("{} compared to {}", a_d, b_d));
                     expansions.push(format!("{} vs {} reddit", a_d, b_d));
+                    // Brand-qualified variation for names that collide with a
+                    // common English word ("noise", "boat") so the engine
+                    // resolves the brand and not e.g. noise cancellation.
+                    let a_q = ambiguous_brand_qualify(&a_d);
+                    let b_q = ambiguous_brand_qualify(&b_d);
+                    if a_q.is_some() || b_q.is_some() {
+                        expansions.push(format!(
+                            "{} vs {} comparison",
+                            a_q.unwrap_or_else(|| a_d.clone()),
+                            b_q.unwrap_or_else(|| b_d.clone())
+                        ));
+                    }
                     if let Some(year) = extract_year(&q_lower) {
                         expansions.push(format!("{} vs {} {}", a_d, b_d, year));
                     }
