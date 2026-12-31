@@ -5750,6 +5750,9 @@ async fn handle_shopping(
     // enrichment pass derives its budget from the time actually left in the
     // shared 30s request budget instead of assuming a fresh full one.
     let shopping_started = std::time::Instant::now();
+    let mut params = params;
+    let mut headers = headers;
+    headers.insert("x-if-shopping-internal", axum::http::HeaderValue::from_static("1"));
     // 1) Run the SAME /search pipeline (ranking, intent, merge, scoring).
     let (status, body) = handle_search(
         state.clone(),
@@ -18083,6 +18086,38 @@ async fn handle_search(
 
     // ─── Rule-based intent overrides (shared with /intent, see below) ───
     apply_search_intent_overrides(&mut intent, &q, &state.exact_model_config);
+    // Data-driven merchant-brand override: if a low-confidence informational
+    // query names a configured affiliate merchant (e.g. "ajio jeans", "myntra
+    // kurta"), treat it as transactional so it gets commerce ranking and avoids
+    // "explained"/"what is" expansions.
+    if intent.intent == "informational" && intent.confidence < 0.50 {
+        let ql = q.to_lowercase();
+        let is_question = ql.starts_with("what ")
+            || ql.starts_with("how ")
+            || ql.starts_with("why ")
+            || ql.starts_with("who ")
+            || ql.starts_with("when ")
+            || ql.starts_with("where ");
+        if !is_question {
+            let matches_merchant = state.affiliate_ctx.programs.iter().any(|p| {
+                p.enabled
+                    && p.host_suffix
+                        .as_deref()
+                        .and_then(|s| s.trim_end_matches('.').split('.').next())
+                        .map(|brand| brand.len() >= 3 && q_has_word(&ql, brand))
+                        .unwrap_or(false)
+            });
+            if matches_merchant {
+                tracing::info!(
+                    "INTENT OVERRIDE (MERCHANT): '{}' was '{}' (conf={:.3}) -> transactional",
+                    q, intent.intent, intent.confidence
+                );
+                intent.intent = "transactional".to_string();
+                intent.confidence = intent.confidence.max(0.70);
+                intent.distribution.insert("transactional".to_string(), 0.70);
+            }
+        }
+    }
 
     let vector: Option<Vec<f32>> = match embed_res {
         Some(resp) => {
@@ -18113,7 +18148,8 @@ async fn handle_search(
             &q,
             &state.exact_model_config,
         );
-        if is_comm_exp {
+        let is_shopping_req = headers.contains_key("x-if-shopping-internal");
+        if is_comm_exp || is_shopping_req {
             eq.retain(|e| {
                 let el = e.to_lowercase();
                 !el.ends_with(" explained")
