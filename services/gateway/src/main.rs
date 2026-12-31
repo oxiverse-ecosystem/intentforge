@@ -3441,11 +3441,11 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
         }
     }
 
-    // 2. Currency symbol / code followed by an amount: $100, €99, US$ 1,299.00, £50, ₹2,000, Rs. 500
+    // 2. Currency symbol / code followed by an amount: $100, €99, US$ 1,299.00, £50, ₹2,000, Rs. 500, CAD 7
     static RE1: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re1 = RE1.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i)(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)\s*{}",
+            r"(?i)(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd|cad|aud|sgd|aed|nzd|hkd)\s*{}",
             amount_pat
         ))
         .unwrap()
@@ -3463,7 +3463,7 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
     static RE2: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re2 = RE2.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i){}\s*(us\s?dollars?|dollars?|euros?|pounds?|gbp|usd|pkr|inr|rupees?|₨|\brs\.?\b)",
+            r"(?i){}\s*(us\s?dollars?|dollars?|euros?|pounds?|gbp|usd|cad|aud|sgd|aed|nzd|hkd|pkr|inr|rupees?|₨|\brs\.?\b)",
             amount_pat
         ))
         .unwrap()
@@ -3481,7 +3481,7 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
     static RE3: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re3 = RE3.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i)(?:price|cost|starting\s+at|from\s+price|for\s+only)\s*:?\s*(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}",
+            r"(?i)(?:price|cost|starting\s+at|from\s+price|for\s+only)\s*:?\s*(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd|cad|aud|sgd|aed|nzd|hkd)?\s*{}",
             amount_pat
         ))
         .unwrap()
@@ -5078,13 +5078,27 @@ fn commerce_fetch_budget(
 fn is_editorial_or_review_page(url: &str, title: &str) -> bool {
     let url_l = url.to_lowercase();
     let title_l = title.to_lowercase();
-    let editorial_url_seg = [
-        "/review/", "/reviews/", "/best-", "/buying-guide/", "/roundup/",
+    let strict_editorial_seg = [
+        "/review/", "/reviews/", "/buying-guide/", "/roundup/",
         "/select/shopping/", "/news/", "/story/", "/stories/", "/article/",
     ]
     .iter()
     .any(|seg| url_l.contains(seg));
-    if editorial_url_seg {
+    if strict_editorial_seg {
+        return true;
+    }
+    // Store search/product/category URLs (e.g. amazon.in/best-earbuds-under-2000-boat/s?k=...)
+    // commonly use "/best-" or "Best ..." in SEO slugs; do not misclassify them as editorial.
+    let is_store_listing_path = [
+        "/s?", "/dp/", "/gp/", "/p/", "/ip/", "/itm/",
+        "/products/", "/collections/", "/c/", "/bc/",
+    ]
+    .iter()
+    .any(|seg| url_l.contains(seg));
+    if is_store_listing_path {
+        return false;
+    }
+    if url_l.contains("/best-") {
         return true;
     }
     let editorial_title = title_l.contains("tested and reviewed")
@@ -5346,7 +5360,8 @@ async fn enrich_with_commerce_par<F, Fut>(
             r.is_object()
                 && !url.is_empty()
                 && r.get("commerce").is_none()
-                && !is_editorial_or_review_page(url, title)
+                && !is_non_merchant_url(url, title)
+                && !is_listing_or_filter_url(url, "")
         })
         .map(|(idx, _)| idx)
         .take(enrich_window)
@@ -5470,6 +5485,10 @@ async fn enrich_with_commerce_par<F, Fut>(
         }
     }
 
+    // 3b) Fast, zero-network snippet price extraction fallback for results that
+    //     failed/timed-out or were outside the fetch window.
+    apply_snippet_commerce_fallback(results);
+
     tracing::info!(
         "COMMERCE ENRICH: attached facts to {} of {} eligible result(s) in {:?}",
         attached_count,
@@ -5495,6 +5514,124 @@ async fn enrich_with_commerce_par<F, Fut>(
             r["commerce_provenance"] = provenance;
         }
     }
+}
+
+/// True when a URL or snippet is a search/category/filter listing page rather
+/// than a single-product page. Prevents sidebar filter ranges (e.g. Flipkart
+/// "Filters CATEGORIES ... ₹500 ₹1500 ₹2000 ₹3000") or search slugs (`/s?k=...`)
+/// from being misread as a single product's price.
+fn is_listing_or_filter_url(url: &str, snippet: &str) -> bool {
+    let url_l = url.to_lowercase();
+    let listing_seg = [
+        "/s?", "/pr?", "/search?", "/category/", "/categories/",
+        "/collections/", "/c/", "/bc/", "~type/",
+    ]
+    .iter()
+    .any(|seg| url_l.contains(seg));
+    if listing_seg {
+        return true;
+    }
+    let snip_l = snippet.to_lowercase();
+    snip_l.contains("filters") && snip_l.contains("categories")
+}
+
+/// Zero-network snippet price extraction fallback: for any merchant result
+/// lacking a `commerce` block, extract explicit price/currency from its
+/// title + snippet and attach `commerce` (`source: "snippet_extracted"`),
+/// `commerce_provenance`, and top-level `price` / `currency`.
+fn apply_snippet_commerce_fallback(results: &mut [serde_json::Value]) {
+    for r in results.iter_mut() {
+        if !r.is_object() || r.get("commerce").is_some() {
+            continue;
+        }
+        let url = r
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        if url.is_empty() || is_non_merchant_url(&url, title) {
+            continue;
+        }
+        let content = r.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let snippet = format!("{}\n{}", title, content);
+        if is_listing_or_filter_url(&url, &snippet) {
+            continue;
+        }
+        let facts = extract_snippet_facts(&snippet, &url);
+        if facts.price.is_some() || facts.price_low.is_some() {
+            let price_val = facts.price.or(facts.price_low);
+            let curr_val = facts.currency.clone();
+            let offer = CommerceOffer {
+                url: Some(url.clone()),
+                observed_at: Some(now_unix()),
+                source: Some("snippet_extracted".to_string()),
+                data: Some(facts.clone()),
+            };
+            if let Ok(v) = serde_json::to_value(&offer) {
+                r["commerce"] = v;
+            }
+            r["commerce_provenance"] = serde_json::json!({
+                "url": url,
+                "observed_at": offer.observed_at,
+                "source": "snippet_extracted",
+                "data": facts,
+            });
+            if r.get("price").map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(p) = price_val {
+                    r["price"] = serde_json::Value::String(format!("{}", p));
+                }
+            }
+            if r.get("currency").map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(c) = curr_val {
+                    r["currency"] = serde_json::Value::String(c);
+                }
+            }
+        }
+    }
+}
+
+/// Geo-currency filter for `MergedResult` when `geo == "IN"`: drop `.pk` hosts,
+/// priced non-INR offers, and local-index rows explicitly tagged with a non-INR currency.
+fn keep_in_merged_offer(r: &MergedResult) -> bool {
+    if url_host(&r.url).ends_with(".pk") {
+        return false;
+    }
+    let comm_price = r.commerce.as_ref().and_then(|c| c.data.as_ref()).and_then(|d| d.price);
+    let has_price = comm_price.is_some() || r.price.is_some();
+    let curr = r
+        .commerce
+        .as_ref()
+        .and_then(|c| c.data.as_ref())
+        .and_then(|d| d.currency.as_deref())
+        .or(r.currency.as_deref())
+        .unwrap_or("")
+        .to_uppercase();
+    if (has_price || r.is_local) && !curr.is_empty() && curr != "INR" {
+        return false;
+    }
+    true
+}
+
+/// Geo-currency filter for India (`geo == "IN"`): drop `.pk` hosts and priced
+/// non-INR offers while keeping INR-priced and unpriced merchant/web results.
+fn keep_in_geo_offer(r: &serde_json::Value) -> bool {
+    let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    if url_host(url).ends_with(".pk") {
+        return false;
+    }
+    let has_price = r.pointer("/commerce/data/price").is_some()
+        || r.get("price").map(|v| !v.is_null()).unwrap_or(false);
+    if !has_price {
+        return true;
+    }
+    let curr = r
+        .pointer("/commerce/data/currency")
+        .and_then(|v| v.as_str())
+        .or_else(|| r.get("currency").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_uppercase();
+    curr.is_empty() || curr == "INR"
 }
 
 /// Max concurrent page fetches during parallel enrichment. Tuned so that
@@ -5680,7 +5817,14 @@ fn select_shopping_strip(
 ) -> Option<Vec<serde_json::Value>> {
     let strip: Vec<serde_json::Value> = enriched
         .iter()
-        .filter(|r| r.get("commerce").is_some())
+        .filter(|r| {
+            if r.get("commerce").is_none() {
+                return false;
+            }
+            let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            !is_non_merchant_url(url, title)
+        })
         .take(limit)
         .cloned()
         .collect();
@@ -5709,6 +5853,10 @@ fn select_shopping_strip_for_geo(
                 return false;
             };
             let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            if is_non_merchant_url(url, title) {
+                return false;
+            }
             let host = url_host(url);
             let currency = r
                 .get("currency")
@@ -5720,8 +5868,7 @@ fn select_shopping_strip_for_geo(
             if host.ends_with(".pk") || currency == "PKR" {
                 return false;
             }
-            let is_local = r.get("is_local").and_then(|v| v.as_bool()).unwrap_or(false);
-            if is_local && !currency.is_empty() && currency != "INR" {
+            if !currency.is_empty() && currency != "INR" {
                 return false;
             }
             true
@@ -5752,13 +5899,38 @@ async fn handle_shopping(
     JsonQuery(params): JsonQuery<SearchParams>,
     headers: HeaderMap,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-    // Request clock for THIS /shopping request, captured before handle_search is
-    // invoked. handle_search does its own upstream work AND a shopping-block
-    // enrichment pass; measuring from here means the second (safety-net)
-    // enrichment pass derives its budget from the time actually left in the
-    // shared 30s request budget instead of assuming a fresh full one.
-    let shopping_started = std::time::Instant::now();
-    let mut params = params;
+    let q_key = params.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let geo_key = params
+        .country
+        .as_deref()
+        .or(params.geo.as_deref())
+        .or(params.cc.as_deref())
+        .or(params.gl.as_deref())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|s| if s == "UK" { "GB".to_string() } else { s })
+        .or_else(|| {
+            client_ip_from_headers(&headers).and_then(|ip| {
+                state
+                    .geo_locator
+                    .as_ref()
+                    .and_then(|gl| gl.lookup(ip))
+                    .and_then(|g| g.country_code)
+            })
+        })
+        .unwrap_or_else(|| "NONE".to_string());
+    let limit_key = params.limit.or(params.count).or(params.n).unwrap_or(24);
+    let offset_key = params.offset.unwrap_or(0);
+    let shopping_cache_key = format!("shopping:{}:{}:{}:{}", q_key, geo_key, limit_key, offset_key);
+    if !q_key.is_empty() && params.snapshot_id.is_none() {
+        if let Some(cached) = state.cache.get(&shopping_cache_key) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached) {
+                return (axum::http::StatusCode::OK, Json(val));
+            }
+        }
+    }
+
+    let params = params;
     let mut headers = headers;
     headers.insert("x-if-shopping-internal", axum::http::HeaderValue::from_static("1"));
     // 1) Run the SAME /search pipeline (ranking, intent, merge, scoring).
@@ -5773,13 +5945,6 @@ async fn handle_shopping(
     //    enrichment is robust to every other field on UnifiedResponse.
     let mut value = body.0.clone();
 
-    // Clone the shopping block (already enriched by handle_search on the full 22s
-    // wall) BEFORE the mutable borrow below, so we can replay its facts onto the
-    // results array WITHOUT re-fetching the same top-N pages — a second
-    // `enrich_with_commerce_par` pass would consume another 22s and blow past
-    // the 30s TimeoutLayer. handle_search only mutates a CLONE (shop_arr) for the
-    // shopping block, so `results` arrives here WITHOUT commerce and we must
-    // copy it back.
     let shopping_value = value.get("shopping").cloned();
     let geo_cc_owned = value
         .pointer("/geo_location/country_code")
@@ -5789,84 +5954,20 @@ async fn handle_shopping(
 
     let results_attached = match value.get_mut("results").and_then(|v| v.as_array_mut()) {
         Some(arr) => {
-            // ROADMAP item 1/2: attach honest product facts onto already-ranked results.
-            // REUSE: replay commerce facts handle_search already fetched for the
-            // shopping block — eliminates the double-fetch that starved the
-            // /shopping enrichment of wall-clock budget.
+            // Replay commerce facts handle_search already fetched for the shopping block
+            // and apply the zero-network snippet price fallback (skips the redundant
+            // 600ms second-pass HTML scrape that yielded 0 facts over VPN).
             copy_commerce_facts_from_shopping_block(arr, shopping_value.as_ref());
-            // Then enrich ONLY results that still lack commerce (the safety net
-            // for pages handle_search could not reach). The closure receives an
-            // OWNED String (generic bound `FnMut(String) -> Fut`), matching the
-            // `fetch(url.clone())` call inside `enrich_with_commerce`. We clone
-            // the reqwest client out of `state` BEFORE the closure so `state`
-            // stays usable afterward (for `decorate_affiliate`). Crucially, the
-            // returned future must OWN its inputs: returning a future that merely
-            // borrows the closure's `url` local would be a self-referential
-            // closure (E0515). Wrapping the call in `async move` moves the
-            // cloned client and the owned `url` into the future, so no borrow
-            // escapes.
-            let http_client = state.http_client.clone();
-            // Same derivation as the /search main path: this second pass runs
-            // AFTER handle_search has already spent its own budget on upstream
-            // search AND on the shopping-block enrichment, so a flat 22s here
-            // could again overrun the 30s TimeoutLayer. Measure from the start
-            // of THIS request (captured before handle_search was called) so the
-            // two passes share one budget rather than each assuming a full one.
-            // A zero wall is safe with no special case: the wave loop starts no
-            // fetch, facts already copied from the shopping block stay attached,
-            // and everything else keeps its honest null provenance.
-            // Skip redundant second-pass scraping on /shopping when handle_search
-            // already spent >=2.5s; keeps /api/shopping latency aligned with /search.
-            let has_indexed_commerce = arr.iter().any(|item| item.get("commerce").is_some());
-            let elapsed_ms = shopping_started.elapsed().as_millis() as u64;
-            let second_pass_wall = if elapsed_ms < 2500 {
-                commerce_wall_for_elapsed(shopping_started.elapsed())
-                    .min(std::time::Duration::from_millis(600))
-            } else {
-                std::time::Duration::ZERO
-            };
-            if !has_indexed_commerce && second_pass_wall >= std::time::Duration::from_millis(400) {
-                enrich_with_commerce_par(
-                    arr,
-                    move |url: String| {
-                        let client = http_client.clone();
-                        async move {
-                            fetch_page_html(&client, &url).await
-                        }
-                    },
-                    second_pass_wall,
-                    state.commerce_config.enrich_window,
-                )
-                .await;
-            }
+            apply_snippet_commerce_fallback(arr);
             // On /shopping, when geo == "IN", drop priced non-INR rows (e.g. foreign
             // USD/EUR/CAD WDC boutiques or .pk PKR pages) while keeping INR-priced
             // rows and unpriced merchant/web pages (fail-open if all would be dropped).
-            let keep_in_shopping = |r: &serde_json::Value| -> bool {
-                let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                if url_host(url).ends_with(".pk") {
-                    return false;
-                }
-                let has_price = r.pointer("/commerce/data/price").is_some()
-                    || r.get("price").map(|v| !v.is_null()).unwrap_or(false);
-                if !has_price {
-                    return true;
-                }
-                let curr = r
-                    .pointer("/commerce/data/currency")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| r.get("currency").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .to_uppercase();
-                curr.is_empty() || curr == "INR"
-            };
             if geo_cc_owned
                 .as_deref()
                 .map(|c| c.eq_ignore_ascii_case("in"))
                 .unwrap_or(false)
-                && arr.iter().any(keep_in_shopping)
             {
-                arr.retain(keep_in_shopping);
+                arr.retain(keep_in_geo_offer);
                 shopping_filtered_count = Some(arr.len());
             }
             // ROADMAP item 3: strict post-rank affiliate decoration (never reorders).
@@ -5916,6 +6017,13 @@ async fn handle_shopping(
     if let Some(cnt) = shopping_filtered_count {
         value["results_after_filter"] = serde_json::json!(cnt);
         value["total"] = serde_json::json!(cnt);
+    }
+    let has_err = value.get("error").map(|v| !v.is_null()).unwrap_or(false);
+    let non_empty = value.get("results").and_then(|r| r.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+    if status == axum::http::StatusCode::OK && !has_err && non_empty && !q_key.is_empty() {
+        if let Ok(json_str) = serde_json::to_string(&value) {
+            state.cache.put(shopping_cache_key, json_str, Duration::from_secs(300));
+        }
     }
     (status, Json(value))
 }
@@ -20797,7 +20905,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // Apply pagination (limit & offset)
     let limit = params.limit.or(params.count).or(params.n).unwrap_or(24);
     let offset = params.offset.unwrap_or(0);
-    let post_filter_count = results.len();
+    let mut post_filter_count = results.len();
     // ── Honest recall-gap signal (round-2026-08-12T1234Z D2 disposition) ──
     // Compute which of the query's distinctive terms are absent from ALL
     // returned results. This is an upstream recall limitation, NOT a ranking
@@ -21122,8 +21230,12 @@ let mut results = match tokio::task::spawn_blocking(move || {
             .iter()
             .take(state.commerce_config.enrich_window)
             .any(|r| r.commerce.is_some());
-        if !is_commercial || (!has_preindexed_commerce && shop_budget_ms < 600) {
-            return (None, std::collections::HashMap::<String, (String, Option<String>)>::new());
+        if !is_commercial {
+            return (
+                None,
+                std::collections::HashMap::<String, (String, Option<String>)>::new(),
+                std::collections::HashMap::<String, (CommerceOffer, Option<CommerceBlock<()>>)>::new(),
+            );
         }
         let mut shop_arr: Vec<serde_json::Value> = paginated_results
             .iter()
@@ -21131,9 +21243,9 @@ let mut results = match tokio::task::spawn_blocking(move || {
             .filter_map(|r| serde_json::to_value(r).ok())
             .collect();
         if shop_arr.is_empty() {
-            return (None, std::collections::HashMap::new());
+            return (None, std::collections::HashMap::new(), std::collections::HashMap::new());
         }
-        if !has_preindexed_commerce {
+        if !has_preindexed_commerce && shop_budget_ms >= 600 {
             let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
                 .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS))
                 .min(std::time::Duration::from_millis(shop_budget_ms));
@@ -21149,15 +21261,31 @@ let mut results = match tokio::task::spawn_blocking(move || {
             )
             .await;
         }
-        // Extract verified commerce prices by URL so returned `results` carry them too.
+        // Always run zero-network snippet price extraction fallback so snippet-only
+        // prices (e.g. "Rs. 3,159") populate commerce + shopping strip even when
+        // network enrichment was skipped or timed out.
+        apply_snippet_commerce_fallback(&mut shop_arr);
+
+        // Extract verified commerce prices & blocks by URL so returned `results` carry them too.
         let mut verified_prices: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
+        let mut enriched_commerce: std::collections::HashMap<String, (CommerceOffer, Option<CommerceBlock<()>>)> = std::collections::HashMap::new();
         for item in &shop_arr {
-            if let (Some(u), Some(c_price)) = (
-                item.get("url").and_then(|v| v.as_str()),
-                item.pointer("/commerce/price").and_then(|v| v.as_f64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string()))),
-            ) {
-                let curr = item.pointer("/commerce/currency").and_then(|v| v.as_str()).map(|s| s.to_string());
-                verified_prices.insert(u.to_string(), (c_price, curr));
+            if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                if let Some(c_price) = item
+                    .pointer("/commerce/data/price")
+                    .and_then(|v| v.as_f64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
+                {
+                    let curr = item.pointer("/commerce/data/currency").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    verified_prices.insert(u.to_string(), (c_price, curr));
+                }
+                if let Some(comm_val) = item.get("commerce") {
+                    if let Ok(offer) = serde_json::from_value::<CommerceOffer>(comm_val.clone()) {
+                        let prov = item
+                            .get("commerce_provenance")
+                            .and_then(|p| serde_json::from_value::<CommerceBlock<()>>(p.clone()).ok());
+                        enriched_commerce.insert(u.to_string(), (offer, prov));
+                    }
+                }
             }
         }
         let geo_cc = geo_location.as_ref().and_then(|g| g.country_code.as_deref());
@@ -21178,31 +21306,87 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 Some(block)
             }
         };
-        (block, verified_prices)
+        (block, verified_prices, enriched_commerce)
     };
 
-    let (deep_result, (shopping_block, enriched_prices)) = tokio::join!(deep_fut, shopping_fut);
+    let (deep_result, (shopping_block, enriched_prices, enriched_commerce)) = tokio::join!(deep_fut, shopping_fut);
 
-    // Attach verified prices onto returned `paginated_results` (from commerce
-    // enrichment or explicit snippet detection) so `price_verified` always
-    // matches the actual `price` fields present on returned results.
+    // Attach verified prices & commerce onto returned `paginated_results` and `results`
+    // (from commerce enrichment or explicit snippet detection) so `price`, `currency`,
+    // `commerce`, and `price_verified` are consistent across `/search` and `/shopping`.
     if has_price_bound || is_commercial {
-        for r in paginated_results.iter_mut() {
+        let attach_price_and_commerce = |r: &mut MergedResult| {
+            if r.commerce.is_none() {
+                if let Some((offer, prov)) = enriched_commerce.get(&r.url) {
+                    r.commerce = Some(offer.clone());
+                    if r.commerce_provenance.is_none() {
+                        r.commerce_provenance = prov.clone();
+                    }
+                }
+            }
             if r.price.is_none() {
                 if let Some((p, curr)) = enriched_prices.get(&r.url) {
                     r.price = Some(p.clone());
                     if r.currency.is_none() {
                         r.currency = curr.clone();
                     }
-                } else if has_price_bound && !is_non_merchant_url(&r.url, &r.title) {
-                    if let Some(p_info) = r.get_price() {
-                        r.price = Some(format!("{}", p_info.amount));
+                } else if !is_non_merchant_url(&r.url, &r.title) && !is_listing_or_filter_url(&r.url, &r.content) {
+                    let snippet = format!("{}\n{}", r.title, r.content);
+                    let facts = extract_snippet_facts(&snippet, &r.url);
+                    if let Some(p) = facts.price.or(facts.price_low) {
+                        r.price = Some(format!("{}", p));
                         if r.currency.is_none() {
-                            r.currency = Some(p_info.currency);
+                            r.currency = facts.currency.clone();
+                        }
+                        if r.commerce.is_none() {
+                            let obs = now_unix();
+                            r.commerce = Some(CommerceOffer {
+                                url: Some(r.url.clone()),
+                                observed_at: Some(obs),
+                                source: Some("snippet_extracted".to_string()),
+                                data: Some(facts),
+                            });
+                            if r.commerce_provenance.is_none() {
+                                r.commerce_provenance = Some(CommerceBlock {
+                                    url: Some(r.url.clone()),
+                                    observed_at: Some(obs),
+                                    source: Some("snippet_extracted".to_string()),
+                                    data: Some(()),
+                                });
+                            }
                         }
                     }
                 }
             }
+        };
+        for r in paginated_results.iter_mut() {
+            attach_price_and_commerce(r);
+        }
+        for r in results.iter_mut() {
+            attach_price_and_commerce(r);
+        }
+    }
+
+    // For Indian geo on commercial queries, filter out `.pk` and foreign-currency
+    // priced offers (e.g. USD/EUR/CAD WDC boutiques) on `/search` just like `/shopping`
+    // (fail-open if all results would be removed).
+    let is_india_geo = geo_location
+        .as_ref()
+        .and_then(|g| g.country_code.as_deref())
+        .map(|c| c.eq_ignore_ascii_case("in"))
+        .unwrap_or(false);
+    if is_commercial && is_india_geo {
+        if paginated_results.iter().any(keep_in_merged_offer) {
+            paginated_results.retain(keep_in_merged_offer);
+        } else {
+            paginated_results.retain(|r| !r.is_local || keep_in_merged_offer(r));
+        }
+        if results.iter().any(keep_in_merged_offer) {
+            results.retain(keep_in_merged_offer);
+            post_filter_count = results.len();
+        } else {
+            results.retain(|r| !r.is_local || keep_in_merged_offer(r));
+            post_filter_count = results.len();
         }
     }
     let verified_price_count = paginated_results.iter().filter(|r| r.price.is_some()).count();
@@ -22763,6 +22947,7 @@ fn fast_cache_key(q: &str, limit: usize) -> String {
 async fn handle_search_fast(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     JsonQuery(params): JsonQuery<SearchParams>,
+    headers: HeaderMap,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     let q = params.q.clone().unwrap_or_default();
     let q_encoded = urlencoding::encode(&q);
@@ -22780,11 +22965,43 @@ async fn handle_search_fast(
         );
     }
 
+    // Resolve viewer country (honouring explicit ?country=/geo=/cc=/gl= override).
+    let explicit_cc = params
+        .country
+        .as_deref()
+        .or(params.geo.as_deref())
+        .or(params.cc.as_deref())
+        .or(params.gl.as_deref())
+        .map(|s| s.trim())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|s| {
+            let up = s.to_ascii_uppercase();
+            if up == "UK" { "GB".to_string() } else { up }
+        });
+    let geo_cc = explicit_cc.or_else(|| {
+        client_ip_from_headers(&headers).and_then(|ip| {
+            state
+                .geo_locator
+                .as_ref()
+                .and_then(|gl| gl.lookup(ip))
+                .and_then(|g| g.country_code)
+        })
+    });
+    let is_india_geo = geo_cc
+        .as_deref()
+        .map(|c| c.eq_ignore_ascii_case("in"))
+        .unwrap_or(false);
+
     // Check cache first
     let q_lower = q.to_lowercase();
     let is_fast_commercial = is_exact_model_query(&q_lower, &state.exact_model_config)
-        || state.commerce_signals.has_transactional_keyword(&q_lower);
-    let cache_key = fast_cache_key(&q, limit);
+        || state.commerce_signals.has_transactional_keyword(&q_lower)
+        || state.commerce_signals.has_product_keyword(&q_lower);
+    let cache_key = format!(
+        "{}:{}",
+        fast_cache_key(&q, limit),
+        geo_cc.as_deref().unwrap_or("NONE")
+    );
     if let Some(cached) = state.cache.get(&cache_key) {
         let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
         if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
@@ -22830,6 +23047,9 @@ async fn handle_search_fast(
         let filtered: Vec<MergedResult> = results.iter().filter(|r| r.quality >= 0.45).cloned().collect();
         if filtered.is_empty() { results } else { filtered }
     };
+    if is_fast_commercial && is_india_geo {
+        results.retain(keep_in_merged_offer);
+    }
     results.truncate(limit);
     let mut response = serde_json::json!({
         "source": "local",
