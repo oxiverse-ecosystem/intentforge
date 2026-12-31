@@ -208,6 +208,14 @@ struct SearchParams {
     offset: Option<usize>,
     #[serde(default)]
     ip: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    geo: Option<String>,
+    #[serde(default)]
+    cc: Option<String>,
+    #[serde(default)]
+    gl: Option<String>,
     /// If supplied, page from a previously returned ranked snapshot instead of
     /// re-running the upstream fan-out. Falls back to a fresh search on miss.
     #[serde(default)]
@@ -16695,11 +16703,46 @@ async fn handle_search(
     // than the upstream geo parameters do, so including them would fragment the
     // cache without changing results.
     let client_ip: Option<IpAddr> = client_ip_from_headers(&headers);
+    // Explicit country override via ?country=IN, ?geo=IN, ?cc=IN, or ?gl=in
+    // takes precedence over IP geolocation (so VPN users can force IN/US/etc.).
+    let explicit_country_param = params
+        .country
+        .as_deref()
+        .or(params.geo.as_deref())
+        .or(params.cc.as_deref())
+        .or(params.gl.as_deref())
+        .map(|s| s.trim())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_uppercase());
     // Look up geolocation immediately — used for the cache key, SearXNG URL
     // construction, ranking geo-boost, and local query expansion.
-    let geo_location: Option<geoloc::GeoLocation> = client_ip.and_then(|ip| {
-        state.geo_locator.as_ref().and_then(|gl| gl.lookup(ip))
-    });
+    let geo_location: Option<geoloc::GeoLocation> = if let Some(cc) = explicit_country_param {
+        let country_name = match cc.as_str() {
+            "IN" => Some("India".to_string()),
+            "US" => Some("United States".to_string()),
+            "GB" | "UK" => Some("United Kingdom".to_string()),
+            "CA" => Some("Canada".to_string()),
+            "AU" => Some("Australia".to_string()),
+            "DE" => Some("Germany".to_string()),
+            "FR" => Some("France".to_string()),
+            "SG" => Some("Singapore".to_string()),
+            _ => None,
+        };
+        Some(geoloc::GeoLocation {
+            country_code: Some(if cc == "UK" { "GB".to_string() } else { cc }),
+            country_name,
+            region: None,
+            city: None,
+            postal_code: None,
+            latitude: None,
+            longitude: None,
+            time_zone: None,
+        })
+    } else {
+        client_ip.and_then(|ip| {
+            state.geo_locator.as_ref().and_then(|gl| gl.lookup(ip))
+        })
+    };
 
     // 0b. Cache key geometry. The lookup itself happens AFTER spell correction
     // (see 0b.5) so the key is built from the CORRECTED query -- otherwise
@@ -21087,9 +21130,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
         let block = match strip {
             None => None,
             Some(mut strip) => {
-                if is_exact_model_query(&q_lower, &state.exact_model_config) {
-                    decorate_affiliate(&mut strip, &state.affiliate_ctx);
-                }
+                decorate_search_results(&mut strip, true, &state.affiliate_ctx);
                 let mut block = serde_json::json!({ "results": strip });
                 if let Some(arr_ref) = block.get("results").and_then(|v| v.as_array()) {
                     let comparisons = build_offer_comparisons(arr_ref);
@@ -28491,7 +28532,7 @@ mod fast_limit_tests {
     fn params(limit: Option<usize>, count: Option<usize>, n: Option<usize>) -> SearchParams {
         SearchParams {
             q: Some("rust".into()), limit, count, n,
-            offset: None, ip: None, snapshot_id: None,
+            offset: None, ip: None, country: None, geo: None, cc: None, gl: None, snapshot_id: None,
         }
     }
 
