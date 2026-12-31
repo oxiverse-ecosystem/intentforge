@@ -28532,7 +28532,7 @@ mod fast_limit_tests {
     fn params(limit: Option<usize>, count: Option<usize>, n: Option<usize>) -> SearchParams {
         SearchParams {
             q: Some("rust".into()), limit, count, n,
-            offset: None, ip: None, snapshot_id: None,
+            offset: None, ip: None, country: None, geo: None, cc: None, gl: None, snapshot_id: None,
         }
     }
 
