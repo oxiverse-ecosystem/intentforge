@@ -21401,7 +21401,13 @@ let mut results = match tokio::task::spawn_blocking(move || {
     };
 
     let shopping_fut = async {
-        let shop_budget_ms = remaining_for_post_ms.min(1500);
+        // Commerce enrichment gets its own bounded window instead of the leftover of
+        // the 3.7s latency target: when the search phase itself takes >3.7s the old
+        // `remaining_for_post_ms` was 0, so no page was ever fetched and the shopping
+        // block vanished. The request's overall 30s budget still gates it.
+        let wall_left_ms = commerce_wall_for_elapsed(request_started.elapsed())
+            .as_millis() as u64;
+        let shop_budget_ms = 1500u64.min(wall_left_ms);
         let has_preindexed_commerce = paginated_results
             .iter()
             .take(state.commerce_config.enrich_window)
@@ -21421,9 +21427,8 @@ let mut results = match tokio::task::spawn_blocking(move || {
         if shop_arr.is_empty() {
             return (None, std::collections::HashMap::new(), std::collections::HashMap::new());
         }
-        if !has_preindexed_commerce && shop_budget_ms >= 600 {
-            let enrichment_wall = commerce_wall_for_elapsed(request_started.elapsed())
-                .min(std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS))
+        if !has_preindexed_commerce && shop_budget_ms >= 400 {
+            let enrichment_wall = std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS)
                 .min(std::time::Duration::from_millis(shop_budget_ms));
             let http_client = client.clone();
             enrich_with_commerce_par(
