@@ -23147,6 +23147,7 @@ fn fallback_intent(q: &str) -> IntentResponse {
         structured_constraints: structured,
         expanded_queries: vec![q.to_string()],
         distribution: std::collections::HashMap::new(),
+        commercial_score: 0.0,
     }
 }
 
