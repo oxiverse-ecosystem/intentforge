@@ -399,6 +399,9 @@ struct IntentResponse {
     expanded_queries: Vec<String>,
     #[serde(default)]
     distribution: std::collections::HashMap<String, f32>,
+    /// Semantic commercial-intent score from the intent engine's embedding probe.
+    #[serde(default)]
+    commercial_score: f32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -5926,6 +5929,7 @@ fn is_commercial_intent(
     signals: &CommerceSignals,
     query: &str,
     exact_model_cfg: &ExactModelConfig,
+    commercial_score: f32,
 ) -> bool {
     if has_price_bound {
         return true;
@@ -5960,9 +5964,9 @@ fn is_commercial_intent(
     if signals.has_transactional_keyword(query) {
         return true;
     }
-    // A retail product/brand noun ("wireless earbuds", "boat airdopes", "nike")
-    // is itself a shopping signal on a product query.
-    if signals.has_product_keyword(query) {
+    // Semantic commercial signal: the intent engine's embedding probe scores
+    // product/shopping queries directly (no keyword list).
+    if commercial_score >= 0.50 {
         return true;
     }
     false
@@ -14672,10 +14676,6 @@ struct CommerceSignals {
     /// matches against the query. This is a SUPPLEMENT to the intent engine's
     /// label/distribution — never a standalone classifier.
     transactional_keywords: Vec<String>,
-    /// Product category and consumer-brand keywords (loaded from signals.json)
-    /// used only to rescue low-confidence informational queries that lack any
-    /// informational/how-to/comparison markers.
-    product_keywords: Vec<String>,
 }
 
 impl Default for CommerceSignals {
@@ -14690,7 +14690,6 @@ impl Default for CommerceSignals {
             .into_iter()
             .map(String::from)
             .collect(),
-            product_keywords: Vec::new(),
         }
     }
 }
@@ -14711,16 +14710,6 @@ impl CommerceSignals {
                             .collect();
                         if !loaded.is_empty() {
                             sig.transactional_keywords = loaded;
-                        }
-                    }
-                    if let Some(pk) = v.get("product_keywords").and_then(|x| x.as_array()) {
-                        let loaded: Vec<String> = pk
-                            .iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if !loaded.is_empty() {
-                            sig.product_keywords = loaded;
                         }
                     }
                 }
@@ -14760,10 +14749,6 @@ impl CommerceSignals {
         Self::has_whole_word_in_list(&self.transactional_keywords, query)
     }
 
-    /// True when the query contains any configured product/brand keyword as a WHOLE WORD.
-    fn has_product_keyword(&self, query: &str) -> bool {
-        Self::has_whole_word_in_list(&self.product_keywords, query)
-    }
 }
 
 struct AppState {
@@ -17099,8 +17084,7 @@ async fn handle_search(
                 };
                 let mut val = serde_json::to_value(response).unwrap_or_default();
                 let is_comm = is_exact_model_query(&q_cleaned_spelling.to_lowercase(), &state.exact_model_config)
-                    || state.commerce_signals.has_transactional_keyword(&q_cleaned_spelling)
-                    || state.commerce_signals.has_product_keyword(&q_cleaned_spelling);
+                    || state.commerce_signals.has_transactional_keyword(&q_cleaned_spelling);
                 if let Some(arr) = val.get_mut("results").and_then(|r| r.as_array_mut()) {
                     decorate_search_results(arr, is_comm, &state.affiliate_ctx);
                 }
@@ -17228,8 +17212,7 @@ async fn handle_search(
                     let mut value: serde_json::Value = serde_json::from_str(&response_json).unwrap_or(serde_json::json!({}));
                     let is_comm = value.get("intent").and_then(|v| v.as_str()) == Some("transactional")
                         || is_exact_model_query(&q_cleaned_spelling.to_lowercase(), &state.exact_model_config)
-                        || state.commerce_signals.has_transactional_keyword(&q_cleaned_spelling)
-                        || state.commerce_signals.has_product_keyword(&q_cleaned_spelling);
+                        || state.commerce_signals.has_transactional_keyword(&q_cleaned_spelling);
                     if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
                         decorate_search_results(arr, is_comm, &state.affiliate_ctx);
                     }
@@ -18517,7 +18500,7 @@ async fn handle_search(
                         .map(|brand| brand.len() >= 3 && q_has_word(&ql, brand))
                         .unwrap_or(false)
             });
-            let matches_product = state.commerce_signals.has_product_keyword(&ql);
+            let matches_product = intent.commercial_score >= 0.50;
             if matches_merchant || matches_product {
                 tracing::info!(
                     "INTENT OVERRIDE (COMMERCE): '{}' was '{}' (conf={:.3}) -> transactional",
@@ -18558,6 +18541,7 @@ async fn handle_search(
             &state.commerce_signals,
             &q,
             &state.exact_model_config,
+            intent.commercial_score,
         );
         let is_shopping_req = headers.contains_key("x-if-shopping-internal");
         if is_comm_exp || is_shopping_req {
@@ -21346,6 +21330,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
         &state.commerce_signals,
         &q,
         &state.exact_model_config,
+        intent.commercial_score,
     );
 
     // Keep total /search latency under 4s by capping post-fan-out enrichment to the
@@ -23211,8 +23196,7 @@ async fn handle_search_fast(
     // Check cache first
     let q_lower = q.to_lowercase();
     let is_fast_commercial = is_exact_model_query(&q_lower, &state.exact_model_config)
-        || state.commerce_signals.has_transactional_keyword(&q_lower)
-        || state.commerce_signals.has_product_keyword(&q_lower);
+        || state.commerce_signals.has_transactional_keyword(&q_lower);
     let cache_key = format!(
         "{}:{}",
         fast_cache_key(&q, limit),
@@ -23446,16 +23430,16 @@ mod exact_model_gate_tests {
         let signals = CommerceSignals::default();
         let cfg = ExactModelConfig::default();
         assert!(
-            is_commercial_intent("informational", &dist, false, &signals, "sony wh-1000xm5", &cfg),
+            is_commercial_intent("informational", &dist, false, &signals, "sony wh-1000xm5", &cfg, 0.0),
             "exact-model query must be commercial even without price keyword"
         );
         assert!(
-            is_commercial_intent("informational", &dist, false, &signals, "iphone 16 pro max", &cfg),
+            is_commercial_intent("informational", &dist, false, &signals, "iphone 16 pro max", &cfg, 0.0),
             "exact-model query must be commercial even without price keyword"
         );
         // But a non-exact-model query must NOT be commercial
         assert!(
-            !is_commercial_intent("informational", &dist, false, &signals, "best wireless earbuds", &cfg),
+            !is_commercial_intent("informational", &dist, false, &signals, "best wireless earbuds", &cfg, 0.0),
             "broad category query must not be commercial"
         );
     }
@@ -26888,7 +26872,7 @@ structured product data, so nothing must be extracted from the body.</p></body><
         dist.insert("informational".to_string(), 0.1);
         let signals = CommerceSignals::default();
         let cfg = ExactModelConfig::default();
-        assert!(is_commercial_intent("transactional", &dist, false, &signals, "test", &cfg));
+        assert!(is_commercial_intent("transactional", &dist, false, &signals, "test", &cfg, 0.0));
     }
 
     #[test]
@@ -26903,7 +26887,7 @@ structured product data, so nothing must be extracted from the body.</p></body><
         // argmax label is "comparison" but transactional prob >= 0.50 => commercial.
         let signals = CommerceSignals::default();
         let cfg = ExactModelConfig::default();
-        assert!(is_commercial_intent("comparison", &dist, false, &signals, "test", &cfg));
+        assert!(is_commercial_intent("comparison", &dist, false, &signals, "test", &cfg, 0.0));
     }
 
     #[test]
@@ -26914,7 +26898,7 @@ structured product data, so nothing must be extracted from the body.</p></body><
         let dist = std::collections::HashMap::new();
         let signals = CommerceSignals::default();
         let cfg = ExactModelConfig::default();
-        assert!(is_commercial_intent("informational", &dist, true, &signals, "test", &cfg));
+        assert!(is_commercial_intent("informational", &dist, true, &signals, "test", &cfg, 0.0));
     }
 
     #[test]
@@ -26928,7 +26912,7 @@ structured product data, so nothing must be extracted from the body.</p></body><
         dist.insert("transactional".to_string(), 0.02);
         let signals = CommerceSignals::default();
         let cfg = ExactModelConfig::default();
-        assert!(!is_commercial_intent("informational", &dist, false, &signals, "rust ownership", &cfg));
+        assert!(!is_commercial_intent("informational", &dist, false, &signals, "rust ownership", &cfg, 0.0));
     }
 
     // ── Commerce config + signals data-file wiring tests ─────────────────────
@@ -26994,12 +26978,12 @@ structured product data, so nothing must be extracted from the body.</p></body><
         let sig = CommerceSignals::default();
         let cfg = ExactModelConfig::default();
         assert!(
-            is_commercial_intent("informational", &dist, false, &sig, "buy wireless earbuds", &cfg),
+            is_commercial_intent("informational", &dist, false, &sig, "buy wireless earbuds", &cfg, 0.0),
             "transactional keyword 'buy' should boost commercial intent"
         );
         // Same but with a non-transactional query — should NOT be commercial
         assert!(
-            !is_commercial_intent("informational", &dist, false, &sig, "rust ownership", &cfg),
+            !is_commercial_intent("informational", &dist, false, &sig, "rust ownership", &cfg, 0.0),
             "non-transactional query must not be boosted"
         );
     }
@@ -28452,7 +28436,7 @@ mod affiliate_mainpath_tests {
         dist.insert("transactional".to_string(), 0.85);
         let sig = CommerceSignals::load();
         let cfg = ExactModelConfig::default();
-        assert!(is_commercial_intent("transactional", &dist, false, &sig, "buy iphone 16", &cfg));
+        assert!(is_commercial_intent("transactional", &dist, false, &sig, "buy iphone 16", &cfg, 0.0));
     }
 
     #[test]
@@ -28460,7 +28444,7 @@ mod affiliate_mainpath_tests {
         let dist = std::collections::HashMap::new();
         let sig = CommerceSignals::load();
         let cfg = ExactModelConfig::default();
-        assert!(is_commercial_intent("informational", &dist, true, &sig, "laptop under 500", &cfg));
+        assert!(is_commercial_intent("informational", &dist, true, &sig, "laptop under 500", &cfg, 0.0));
     }
 
     #[test]
@@ -28470,7 +28454,7 @@ mod affiliate_mainpath_tests {
         dist.insert("transactional".to_string(), 0.55);
         let sig = CommerceSignals::load();
         let cfg = ExactModelConfig::default();
-        assert!(is_commercial_intent("comparison", &dist, false, &sig, "iphone vs pixel", &cfg));
+        assert!(is_commercial_intent("comparison", &dist, false, &sig, "iphone vs pixel", &cfg, 0.0));
     }
 
     #[test]
@@ -28480,7 +28464,7 @@ mod affiliate_mainpath_tests {
         dist.insert("transactional".to_string(), 0.1);
         let sig = CommerceSignals::load();
         let cfg = ExactModelConfig::default();
-        assert!(!is_commercial_intent("informational", &dist, false, &sig, "rust ownership", &cfg));
+        assert!(!is_commercial_intent("informational", &dist, false, &sig, "rust ownership", &cfg, 0.0));
     }
 
     #[test]
@@ -28526,7 +28510,7 @@ mod affiliate_mainpath_tests {
         dist.insert("informational".to_string(), 0.95);
         let sig = CommerceSignals::load();
         let cfg = ExactModelConfig::default();
-        let is_commercial = is_commercial_intent("informational", &dist, false, &sig, "how does rust work", &cfg);
+        let is_commercial = is_commercial_intent("informational", &dist, false, &sig, "how does rust work", &cfg, 0.0);
         assert!(!is_commercial, "informational query must not trigger affiliate decoration");
     }
 }
@@ -29234,5 +29218,20 @@ mod model_exactness_tests {
         let c = cs.iter().find(|c| c.raw_token == "s24").unwrap();
         assert_eq!(title_model_satisfies(&toks("Samsung Galaxy S24 Ultra review"), c), Some(true));
         assert_eq!(title_model_satisfies(&toks("Samsung Galaxy A37 review"), c), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod commercial_probe_tests {
+    use super::*;
+
+    #[test]
+    fn commercial_score_marks_product_queries_commercial() {
+        let dist = std::collections::HashMap::new();
+        let signals = CommerceSignals::default();
+        let cfg = ExactModelConfig::default();
+        assert!(is_commercial_intent("informational", &dist, false, &signals, "wireless earbuds", &cfg, 0.66));
+        assert!(is_commercial_intent("comparison", &dist, false, &signals, "nike vs ultraboost", &cfg, 0.59));
+        assert!(!is_commercial_intent("informational", &dist, false, &signals, "rust ownership", &cfg, 0.26));
     }
 }

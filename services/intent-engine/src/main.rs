@@ -129,6 +129,10 @@ pub struct IntentResponse {
     pub expanded_queries: Vec<String>,
     #[serde(default)]
     pub distribution: std::collections::HashMap<String, f32>, // calibrated probability distribution
+    /// Semantic commercial intent: P(shopping/product query) from the binary
+    /// probe over the query embedding. 0.0 when the probe/embedding is absent.
+    #[serde(default)]
+    pub commercial_score: f32,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -173,6 +177,39 @@ struct ConfidenceConfig {
 }
 
 static CONFIG: OnceLock<IntentWeights> = OnceLock::new();
+
+// ─── Commercial-intent probe ────────────────────────────────────────
+// A binary logistic probe over the same Candle embeddings used by the
+// 8-class classifier. Trained (see train_commercial_probe.py) to separate
+// shopping/product queries from everything else — no keyword lists.
+#[derive(Debug, Deserialize, Clone)]
+struct CommercialProbe {
+    weights: Vec<f64>,
+    bias: f64,
+    #[serde(default = "default_commercial_threshold")]
+    threshold: f64,
+}
+
+fn default_commercial_threshold() -> f64 { 0.55 }
+
+impl CommercialProbe {
+    fn score(&self, embedding: &[f32]) -> f32 {
+        let mut z = self.bias;
+        for (w, e) in self.weights.iter().zip(embedding.iter()) {
+            z += w * (*e as f64);
+        }
+        1.0 / (1.0 + (-z).exp()) as f32
+    }
+}
+
+fn commercial_probe() -> Option<&'static CommercialProbe> {
+    static PROBE: OnceLock<Option<CommercialProbe>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        std::fs::read_to_string("./config/commercial_probe.json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<CommercialProbe>(&s).ok())
+    }).as_ref()
+}
 
 // ─── Constraint Extraction (Algorithmic) ────────────────────────────
 // Extracts positive and negative constraints from natural language queries.
@@ -3227,6 +3264,11 @@ async fn analyze_query(
     let expanded = expand_queries(&expansion_input, &intent, confidence, contains_brand_or_proper_noun(&params.q), &structured);
     tracing::info!("Expanded to {} query variations", expanded.len());
 
+    let commercial_score = match (commercial_probe(), query_embedding.as_ref()) {
+        (Some(probe), Some(emb)) => probe.score(emb),
+        _ => 0.0,
+    };
+
     let result = IntentResponse {
         query: params.q.clone(),
         intent,
@@ -3235,6 +3277,7 @@ async fn analyze_query(
         structured_constraints: structured,
         expanded_queries: expanded,
         distribution,
+        commercial_score,
     };
 
     state.intent_cache.insert(query_norm, result.clone()).await;
