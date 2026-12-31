@@ -98,7 +98,12 @@
     "/reviews/",
     "/guide/",
     "/guides/",
-    "/wiki/"
+    "/wiki/",
+    "/comparison/",
+    "/comparisons/",
+    "/blogs/",
+    "/articles/",
+    "/editorial/"
   ],
   "blocked_subdomain_prefixes": [
     "support",
@@ -116,6 +121,12 @@
     "kb",
     "learn",
     "answers",
-    "discussions"
+    "discussions",
+    "investors",
+    "about",
+    "careers",
+    "corporate",
+    "ir",
+    "chemistry"
   ]
 }
