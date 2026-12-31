@@ -17697,7 +17697,7 @@ async fn handle_search(
             // when that engine fails on a cold circuit, tor2 still returns its
             // healthy bing/wikipedia results inside this budget rather than the
             // gateway discarding the whole tor2 response.
-            let branch_timeout_ms: u64 = if is_tor_url { if url.contains("site%3A") || url.contains("site:") { 6000 } else { 4500 } } else { 2600 };
+            let branch_timeout_ms: u64 = if is_tor_url { if url.contains("site%3A") || url.contains("site:") { 6000 } else { 4500 } } else { 2200 };
             let task = tokio::spawn(async move {
                 let resp = match tokio::time::timeout(
                     std::time::Duration::from_millis(branch_timeout_ms),
@@ -17729,7 +17729,7 @@ async fn handle_search(
                         return SearxResponse { results: vec![], unresponsive_engines: vec![] };
                     }
                     Err(_) => {
-                        tracing::warn!("SearXNG instance timed out (4s): {}", &url[..url.find('?').unwrap_or(url.len())]);
+                        tracing::warn!("SearXNG instance timed out ({}ms): {}", branch_timeout_ms, &url[..url.find('?').unwrap_or(url.len())]);
                         if let Some(ref key) = instance_key_for_searx {
                             circuit_for_searx.record_failure(key);
                         }
@@ -17746,7 +17746,7 @@ async fn handle_search(
                     rotate_all_ips(&format!("429_rate_limit_{}", new_count));
                 }
                 let raw = match tokio::time::timeout(
-                    std::time::Duration::from_secs(4),
+                    std::time::Duration::from_millis(2500),
                     resp.text(),
                 ).await {
                     Ok(Ok(t)) => t,
@@ -17755,7 +17755,7 @@ async fn handle_search(
                         return SearxResponse { results: vec![], unresponsive_engines: vec![] };
                     }
                     Err(_) => {
-                        tracing::warn!("SearXNG instance body read timed out (4s)");
+                        tracing::warn!("SearXNG instance body read timed out (2500ms)");
                         return SearxResponse { results: vec![], unresponsive_engines: vec![] };
                     }
                 };
@@ -18232,9 +18232,9 @@ async fn handle_search(
             let join_deadline = if has_site && tor2_in_fanout {
                 Duration::from_millis(3800)
             } else if tor2_in_fanout {
-                Duration::from_millis(2600)
+                Duration::from_millis(2400)
             } else {
-                Duration::from_millis(2500)
+                Duration::from_millis(2400)
             };
             match tokio::time::timeout(join_deadline, searx_fut_with_timeout).await {
                 Ok(res) => {
