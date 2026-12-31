@@ -97,13 +97,13 @@ engines:
 
   - name: brave
     disabled: false
-    timeout: 2.0
+    timeout: 3.5
 
   - name: startpage
     engine: startpage
     shortcut: spg
     disabled: false
-    timeout: 2.0
+    timeout: 3.5
 
   - name: wikipedia
     disabled: false
@@ -122,7 +122,7 @@ engines:
   # ── New engines (via VPN) ──
   - name: duckduckgo
     disabled: false
-    timeout: 2.0
+    timeout: 3.5
 
   - name: qwant
     engine: qwant
