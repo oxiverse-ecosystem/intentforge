@@ -2972,7 +2972,7 @@ async fn analyze_query(
     // ── Linear probe classification ──
     // Uses logistic regression weights trained on calibration_benchmark_200.csv
     let weights = CONFIG.get().expect("weights not loaded");
-    let (intent, confidence, distribution) = query_embedding.as_ref()
+    let (intent, confidence, mut distribution) = query_embedding.as_ref()
         .map(|emb| linear_classify(emb, weights))
         .unwrap_or_else(|| {
             let mut d = std::collections::HashMap::new();
@@ -2993,7 +2993,21 @@ async fn analyze_query(
         || ql.starts_with("vs ") || ql.starts_with("versus ");
     // At least two distinct candidate entities separated by "or" / "vs"
     // (e.g. "react or vue", "x vs y") ⇒ comparison, not informational/navigational.
-    let has_or_compare = ql.contains(" or ") && ql.split(" or ").count() >= 2;
+    // Both sides must be substantive: "boat airdopes or noise buds" qualifies,
+    // while "x or y" inside an instruction ("press A or B to continue") and
+    // single-word slip-ups ("noise or not") do not.
+    let or_sides_substantive = if let Some((l, r)) = ql.split_once(" or ") {
+        let side_ok = |s: &str| {
+            s.split_whitespace().any(|w| w.len() >= 2 && !matches!(
+                w,
+                "not" | "the" | "a" | "an" | "is" | "it" | "to" | "so" | "do" | "does"
+            ))
+        };
+        side_ok(l) && side_ok(r)
+    } else {
+        false
+    };
+    let has_or_compare = ql.contains(" or ") && ql.split(" or ").count() >= 2 && or_sides_substantive;
     if has_vs || has_or_compare {
         if intent != "comparison" {
             tracing::info!("Lexical override: 'vs'/'or' marker ⇒ comparison (was {})", intent);
@@ -3001,6 +3015,10 @@ async fn analyze_query(
             // High confidence: lexical comparison markers are unambiguous.
             confidence = confidence.max(0.9);
         }
+        // Keep the label and the distribution consistent — downstream ranking and
+        // API consumers read both, and the old code returned intent=comparison
+        // @0.9 with distribution.comparison ≈ 0.05.
+        distribution.insert("comparison".to_string(), confidence.max(0.9));
     }
     // "better than" / "worse than" / "faster than" ⇒ explicit comparison between
     // two entities, not a generic informational query. The linear probe
@@ -3022,6 +3040,7 @@ async fn analyze_query(
         tracing::info!("Lexical override: 'better/worse/faster than' marker ⇒ comparison (was {})", intent);
         intent = "comparison".to_string();
         confidence = confidence.max(0.9);
+        distribution.insert("comparison".to_string(), 0.9);
     }
     // "how to" / "how do i" / "how can i" / "how do you" ⇒ how-to.
     // Raise confidence so it isn't misranked behind informational/navigational.
