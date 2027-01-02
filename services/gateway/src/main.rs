@@ -53,7 +53,7 @@ async fn auth_middleware(
 ) -> axum::response::Response {
     // Phase 1: the leaderboard is public (it returns [] until accounts launch).
     let path = request.uri().path().to_string();
-    if path == "/goals/leaderboard" {
+    if path == "/goals/leaderboard" || path == "/clicks" {
         return next.run(request).await;
     }
     // A verified Supabase access token is accepted on goal routes only.
@@ -7102,6 +7102,81 @@ async fn handle_shopping(
     (status, Json(value))
 }
 
+/// Resolve a click-through destination safely. For vCommission tracking links
+/// (track.vcommission.com/click?...&url=<merchant>) the tracker responds with a
+/// JS interstitial (HTTP 200) instead of a 302; resolve the embedded merchant
+/// URL so GET /clicks reaches the merchant. Reject non-http(s) and private hosts
+/// to prevent open-redirect/SSRF abuse.
+fn resolve_click_target(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_lowercase();
+    let mut target = raw.to_string();
+    if host.ends_with("vcommission.com") {
+        if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "url") {
+            target = v.into_owned();
+        }
+    }
+    let u = reqwest::Url::parse(&target).ok()?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return None;
+    }
+    let h = u.host_str()?.to_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".local")
+        || h == "0.0.0.0"
+        || h == "::1"
+        || h == "[::1]"
+    {
+        return None;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() {
+                    return None;
+                }
+            }
+            IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(u.to_string())
+}
+
+async fn handle_clicks(
+    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let raw = params
+        .get("url")
+        .or_else(|| params.get("u"))
+        .or_else(|| params.get("dest"))
+        .or_else(|| params.get("target"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if raw.is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "missing url parameter"})),
+        )
+            .into_response();
+    }
+    match resolve_click_target(raw) {
+        Some(dest) => {
+            tracing::info!("CLICK redirect host={}", url_host(&dest));
+            axum::response::Redirect::to(&dest).into_response()
+        }
+        None => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid destination url"})),
+        )
+            .into_response(),
+    }
+}
+
 // ─── Affiliate template engine (ROADMAP item 3) ──────────────────────
 // Server-side, data-driven affiliate decoration. NO hardcoded merchant/network
 // knowledge lives in code — everything (network list, template, params, key env
@@ -7868,6 +7943,30 @@ fn decorate_affiliate(results: &mut [serde_json::Value], ctx: &AffiliateCtx) {
             block.insert("fallback".to_string(), serde_json::Value::String(fbu.clone()));
         }
         r["affiliate"] = serde_json::Value::Object(block);
+    }
+    // Merchant offers carry a first-party click-through URL so the raw
+    // affiliate URL is preserved separately. It lives INSIDE the `affiliate`
+    // block: decoration is a strict post-ranking pass that may add `affiliate`
+    // and nothing else on the result object (see
+    // integ_decoration_touches_no_field_except_affiliate_real_data).
+    for r in results.iter_mut() {
+        if let Some(obj) = r.as_object_mut() {
+            let target = obj
+                .get("affiliate")
+                .and_then(|a| a.get("url"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let Some(t) = target {
+                if !t.is_empty() {
+                    if let Some(aff) = obj.get_mut("affiliate").and_then(|a| a.as_object_mut()) {
+                        aff.insert(
+                            "click_url".to_string(),
+                            serde_json::Value::String(format!("/clicks?url={}", urlencoding::encode(&t))),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -16553,6 +16652,7 @@ async fn main() {
         .route("/intent", get(handle_intent))
         .route("/video", get(handle_video))
         .route("/goals/leaderboard", get(goals::handle_leaderboard))
+        .route("/clicks", get(handle_clicks))
         .merge(
             Router::new()
                 .route("/commerce/extract", post(handle_commerce_extract))
