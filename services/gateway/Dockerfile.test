@@ -4,6 +4,7 @@ COPY Cargo.toml ./
 RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 RUN mkdir src && echo "fn main(){}" > src/main.rs
 RUN cargo build --release
+COPY data ./data
 COPY src ./src
 # Rebuild the bin (release) then run the test suite against the same deps cache.
 RUN touch src/main.rs && cargo build --release

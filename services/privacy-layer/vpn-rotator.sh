@@ -220,11 +220,26 @@ while true; do
     if [ "$health_elapsed" -ge "$HEALTH_CHECK_INTERVAL" ]; then
         last_health_check=$now
         ip=$(get_current_ip)
+        ovpn_status=$(wget -qO- --timeout=5 "http://127.0.0.1:8000/v1/openvpn/status" 2>/dev/null | sed -n 's/.*"status"\s*:\s*"\([^"]*\)".*/\1/p')
+        tun_up=0
+        if ip link show tun0 2>/dev/null | grep -q "UP"; then
+            tun_up=1
+        fi
         if [ -z "$ip" ] || [ "$ip" = "unknown" ]; then
-            consecutive_fails=$((consecutive_fails + 1))
-            echo "$(date -u) [vpn-rotator] Health check FAILED ($consecutive_fails consecutive)"
-            if [ "$consecutive_fails" -ge "$CONSECUTIVE_FAIL_THRESHOLD" ]; then
-                rotate_vpn "health_check_failed_${consecutive_fails}_times"
+            if [ "$ovpn_status" = "running" ] && [ "$tun_up" -eq 1 ]; then
+                if [ "$consecutive_fails" -gt 0 ]; then
+                    echo "$(date -u) [vpn-rotator] Health OK (tun0 UP, openvpn=running; publicip lookup unavailable)"
+                fi
+                consecutive_fails=0
+                if [ "$rate_limit_count" -eq 0 ]; then
+                    signal_mode="normal"
+                fi
+            else
+                consecutive_fails=$((consecutive_fails + 1))
+                echo "$(date -u) [vpn-rotator] Health check FAILED ($consecutive_fails consecutive, ovpn=$ovpn_status, tun_up=$tun_up)"
+                if [ "$consecutive_fails" -ge "$CONSECUTIVE_FAIL_THRESHOLD" ]; then
+                    rotate_vpn "health_check_failed_${consecutive_fails}_times"
+                fi
             fi
         else
             if [ "$consecutive_fails" -gt 0 ]; then

@@ -129,6 +129,10 @@ pub struct IntentResponse {
     pub expanded_queries: Vec<String>,
     #[serde(default)]
     pub distribution: std::collections::HashMap<String, f32>, // calibrated probability distribution
+    /// Semantic commercial intent: P(shopping/product query) from the binary
+    /// probe over the query embedding. 0.0 when the probe/embedding is absent.
+    #[serde(default)]
+    pub commercial_score: f32,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -173,6 +177,39 @@ struct ConfidenceConfig {
 }
 
 static CONFIG: OnceLock<IntentWeights> = OnceLock::new();
+
+// ─── Commercial-intent probe ────────────────────────────────────────
+// A binary logistic probe over the same Candle embeddings used by the
+// 8-class classifier. Trained (see train_commercial_probe.py) to separate
+// shopping/product queries from everything else — no keyword lists.
+#[derive(Debug, Deserialize, Clone)]
+struct CommercialProbe {
+    weights: Vec<f64>,
+    bias: f64,
+    #[serde(default = "default_commercial_threshold")]
+    threshold: f64,
+}
+
+fn default_commercial_threshold() -> f64 { 0.55 }
+
+impl CommercialProbe {
+    fn score(&self, embedding: &[f32]) -> f32 {
+        let mut z = self.bias;
+        for (w, e) in self.weights.iter().zip(embedding.iter()) {
+            z += w * (*e as f64);
+        }
+        1.0 / (1.0 + (-z).exp()) as f32
+    }
+}
+
+fn commercial_probe() -> Option<&'static CommercialProbe> {
+    static PROBE: OnceLock<Option<CommercialProbe>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        std::fs::read_to_string("./config/commercial_probe.json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<CommercialProbe>(&s).ok())
+    }).as_ref()
+}
 
 // ─── Constraint Extraction (Algorithmic) ────────────────────────────
 // Extracts positive and negative constraints from natural language queries.
@@ -860,7 +897,36 @@ fn extract_constraints(query: &str) -> Constraints {
     }
 
     // ── Phase 1c: Extract Comparison entities ──
-    // "better than X" → X is a Comparison (benchmark against X)
+    // 1) "A vs B", "A versus B", "A or B" → extract both sides as Comparison entities
+    //    preserving model numbers (e.g. "iphone 15", "pixel 8", "samsung s24").
+    for sep in [" vs. ", " vs ", " versus ", " or "] {
+        if q_lower.contains(sep) {
+            let parts: Vec<&str> = q_lower
+                .split(sep)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() > 1)
+                .collect();
+            if parts.len() >= 2 && parts.len() <= 4 {
+                for part in parts {
+                    let clean_part = part
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_string();
+                    if clean_part.len() > 1 && !entities.iter().any(|e| e.text == clean_part) {
+                        entities.push(QueryEntity {
+                            text: clean_part.clone(),
+                            role: EntityRole::Comparison,
+                        });
+                    }
+                    if clean_part.len() > 1 && !positive.contains(&clean_part) {
+                        positive.push(clean_part);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 2) "better than X" → X is a Comparison (benchmark against X)
     for marker in &comparison_markers {
         let mut search_from = 0;
         while let Some(pos) = q_lower[search_from..].find(marker) {
@@ -1239,6 +1305,49 @@ fn extract_constraints(query: &str) -> Constraints {
                 }
                 !phrase_words.iter().any(|ph| ph.iter().any(|w| w == p))
             });
+        }
+    }
+
+    // ── Phase 6: Product model pairs (name + model number) ──
+    //
+    // "iPhone 15" is one product-model phrase, not a budget figure. Collapse
+    // it into a single positive phrase + Target entity so downstream matching
+    // requires both tokens and the bare number is not left as a spec term.
+    // Quantities after budget words ("boat under 2000") are excluded.
+    {
+        const BUDGET_PREFIXES: &[&str] = &[
+            "under", "below", "less", "above", "over", "upto", "up", "around",
+            "for", "budget", "price", "rs", "inr", "cheap", "within", "max", "min",
+            "between", "from", "to", "than",
+        ];
+        let raw_words: Vec<String> = q_lower
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for i in 0..raw_words.len().saturating_sub(1) {
+            let a = &raw_words[i];
+            let b = &raw_words[i + 1];
+            let is_name = a.len() >= 2 && a.chars().any(|c| c.is_ascii_alphabetic());
+            let is_model_num =
+                !b.is_empty() && b.len() <= 5 && b.chars().all(|c| c.is_ascii_digit());
+            if !is_name || !is_model_num {
+                continue;
+            }
+            if i > 0 && BUDGET_PREFIXES.contains(&raw_words[i - 1].as_str()) {
+                continue;
+            }
+            let phrase = format!("{} {}", a, b);
+            if !positive.iter().any(|p| p == &phrase) {
+                positive.push(phrase.clone());
+            }
+            positive.retain(|p| p != a && p != b);
+            if !entities.iter().any(|e| e.text == phrase) {
+                entities.push(QueryEntity {
+                    text: phrase,
+                    role: EntityRole::Target,
+                });
+            }
         }
     }
 
@@ -2393,6 +2502,24 @@ fn disambiguate_comparison_entity(entity: &str, q_lower: &str) -> String {
     e_trim.to_string()
 }
 
+/// Consumer brands whose name collides with a common English word ("noise",
+/// "boat", ...). Returns a brand-qualified expansion for the entity, or None
+/// when no collision exists.
+fn ambiguous_brand_qualify(entity: &str) -> Option<String> {
+    let first = entity
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let table: &[&str] = &["noise", "boat"];
+    if table.iter().any(|b| *b == first) {
+        Some(format!("{} brand", entity.trim()))
+    } else {
+        None
+    }
+}
+
 fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, constraints: &Constraints) -> Vec<String> {
     let q = query.trim();
     let q_lower = q.to_lowercase();
@@ -2480,14 +2607,31 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
             }
         }
         "comparison" => {
-            if q_lower.contains(" vs ") || q_lower.contains(" versus ") {
-                let replaced = q_lower.replace(" versus ", " vs ");
+            if q_lower.contains(" vs ") || q_lower.contains(" versus ") || q_lower.contains(" or ") {
+                let replaced = q_lower
+                    .replace(" versus ", " vs ")
+                    .replace(" vs. ", " vs ")
+                    .replace(" or ", " vs ");
                 let parts: Vec<&str> = replaced.split(" vs ").map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
                 if parts.len() == 2 {
                     let (a, b) = (parts[0], parts[1]);
                     let a_d = disambiguate_comparison_entity(a, &q_lower);
                     let b_d = disambiguate_comparison_entity(b, &q_lower);
+                    // Brand-qualified variation for names that collide with a
+                    // common English word ("noise", "boat") placed early (within
+                    // the gateway's 3-variation retry window) so the engine
+                    // resolves the brand and not e.g. noise cancellation.
+                    let a_q = ambiguous_brand_qualify(&a_d);
+                    let b_q = ambiguous_brand_qualify(&b_d);
+                    if a_q.is_some() || b_q.is_some() {
+                        expansions.push(format!(
+                            "{} vs {} comparison",
+                            a_q.unwrap_or_else(|| a_d.clone()),
+                            b_q.unwrap_or_else(|| b_d.clone())
+                        ));
+                    }
                     expansions.push(format!("{} {} comparison", a_d, b_d));
+                    expansions.push(format!("{} vs {} reddit", a_d, b_d));
                     expansions.push(format!("{} compared to {}", a_d, b_d));
                     if let Some(year) = extract_year(&q_lower) {
                         expansions.push(format!("{} vs {} {}", a_d, b_d, year));
@@ -2518,6 +2662,7 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                     // Whole-set comparison variations.
                     let joined = entities.join(" ");
                     expansions.push(ctx(format!("{} comparison", joined)));
+                    expansions.push(ctx(format!("{} reddit", joined)));
                     if let Some(year) = extract_year(&q_lower) {
                         expansions.push(ctx(format!("{} comparison {}", joined, year)));
                     }
@@ -2613,6 +2758,11 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                 if core_str.contains("release") || core_str.contains("version") {
                     expansions.push(format!("{} changelog", core_str));
                 }
+            }
+        }
+        "transactional" => {
+            if words.iter().any(|w| *w == "boat") && !q_lower.contains("yacht") && !q_lower.contains("sale") {
+                expansions.push(q.replace("boat", "boAt earbuds"));
             }
         }
         "navigational" => {
@@ -2939,7 +3089,7 @@ async fn analyze_query(
     // ── Linear probe classification ──
     // Uses logistic regression weights trained on calibration_benchmark_200.csv
     let weights = CONFIG.get().expect("weights not loaded");
-    let (intent, confidence, distribution) = query_embedding.as_ref()
+    let (intent, confidence, mut distribution) = query_embedding.as_ref()
         .map(|emb| linear_classify(emb, weights))
         .unwrap_or_else(|| {
             let mut d = std::collections::HashMap::new();
@@ -2960,7 +3110,21 @@ async fn analyze_query(
         || ql.starts_with("vs ") || ql.starts_with("versus ");
     // At least two distinct candidate entities separated by "or" / "vs"
     // (e.g. "react or vue", "x vs y") ⇒ comparison, not informational/navigational.
-    let has_or_compare = ql.contains(" or ") && ql.split(" or ").count() >= 2;
+    // Both sides must be substantive: "boat airdopes or noise buds" qualifies,
+    // while "x or y" inside an instruction ("press A or B to continue") and
+    // single-word slip-ups ("noise or not") do not.
+    let or_sides_substantive = if let Some((l, r)) = ql.split_once(" or ") {
+        let side_ok = |s: &str| {
+            s.split_whitespace().any(|w| w.len() >= 2 && !matches!(
+                w,
+                "not" | "the" | "a" | "an" | "is" | "it" | "to" | "so" | "do" | "does"
+            ))
+        };
+        side_ok(l) && side_ok(r)
+    } else {
+        false
+    };
+    let has_or_compare = ql.contains(" or ") && ql.split(" or ").count() >= 2 && or_sides_substantive;
     if has_vs || has_or_compare {
         if intent != "comparison" {
             tracing::info!("Lexical override: 'vs'/'or' marker ⇒ comparison (was {})", intent);
@@ -2968,6 +3132,10 @@ async fn analyze_query(
             // High confidence: lexical comparison markers are unambiguous.
             confidence = confidence.max(0.9);
         }
+        // Keep the label and the distribution consistent — downstream ranking and
+        // API consumers read both, and the old code returned intent=comparison
+        // @0.9 with distribution.comparison ≈ 0.05.
+        distribution.insert("comparison".to_string(), confidence.max(0.9));
     }
     // "better than" / "worse than" / "faster than" ⇒ explicit comparison between
     // two entities, not a generic informational query. The linear probe
@@ -2989,6 +3157,7 @@ async fn analyze_query(
         tracing::info!("Lexical override: 'better/worse/faster than' marker ⇒ comparison (was {})", intent);
         intent = "comparison".to_string();
         confidence = confidence.max(0.9);
+        distribution.insert("comparison".to_string(), 0.9);
     }
     // "how to" / "how do i" / "how can i" / "how do you" ⇒ how-to.
     // Raise confidence so it isn't misranked behind informational/navigational.
@@ -3145,6 +3314,11 @@ async fn analyze_query(
     let expanded = expand_queries(&expansion_input, &intent, confidence, contains_brand_or_proper_noun(&params.q), &structured);
     tracing::info!("Expanded to {} query variations", expanded.len());
 
+    let commercial_score = match (commercial_probe(), query_embedding.as_ref()) {
+        (Some(probe), Some(emb)) => probe.score(emb),
+        _ => 0.0,
+    };
+
     let result = IntentResponse {
         query: params.q.clone(),
         intent,
@@ -3153,6 +3327,7 @@ async fn analyze_query(
         structured_constraints: structured,
         expanded_queries: expanded,
         distribution,
+        commercial_score,
     };
 
     state.intent_cache.insert(query_norm, result.clone()).await;
