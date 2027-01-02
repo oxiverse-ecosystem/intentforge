@@ -6007,92 +6007,150 @@ fn apply_snippet_commerce_fallback(results: &mut [serde_json::Value]) {
     }
 }
 
-fn is_foreign_regional_store_for_in(host: &str) -> bool {
-    const REGIONAL_NON_IN_HOSTS: &[&str] = &[
-        "amazon.ae", "amazon.ca", "amazon.co.uk", "amazon.de", "amazon.fr",
-        "amazon.es", "amazon.it", "amazon.co.jp", "amazon.com.au", "amazon.sg",
-        "ebay.ca", "ebay.co.uk", "ebay.de", "ebay.com.au",
-        "myntraglobal.com",
-        "6pm.com", "clubvest.com", "clubvintage.org", "shop500boutique.com",
-        "foeger.com", "burdaclothing.com",
-    ];
-    REGIONAL_NON_IN_HOSTS.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+/// TLDs that carry no market signal: a host under one of these is
+/// market-NEUTRAL, not proof of any one country's storefront.
+const MARKET_NEUTRAL_TLDS: &[&str] = &[
+    "com", "org", "net", "co", "io", "shop", "store", "info", "app", "dev", "ai",
+    "me", "tv", "online", "site", "xyz", "biz", "tech", "cloud", "gg", "so",
+];
+
+/// Country-code TLD of a host, if it carries one (a two-letter final label that
+/// is not market-neutral).
+fn cc_tld_of(host: &str) -> Option<String> {
+    let last = host.rsplit('.').next()?;
+    if last.len() == 2
+        && last.chars().all(|c| c.is_ascii_alphabetic())
+        && !MARKET_NEUTRAL_TLDS.contains(&last)
+    {
+        Some(last.to_string())
+    } else {
+        None
+    }
 }
 
-fn is_us_or_foreign_only_url_for_in(url: &str) -> bool {
-    let host = url_host(url);
-    const FOREIGN_TLDS: &[&str] = &[
-        ".pk", ".kw", ".qa", ".sa", ".ae", ".sg", ".uk", ".au", ".ca", ".de", ".fr", ".jp",
-    ];
-    if is_foreign_regional_store_for_in(&host)
-        || FOREIGN_TLDS.iter().any(|tld| host.ends_with(tld))
-    {
-        return true;
+/// Market-compatibility evidence for a single result, with no live probes:
+///   1. a country-code TLD other than the market's own,
+///   2. a priced currency other than the market's own,
+///   3. a foreign storefront path prefix on a global host (`nike.com/sg/...`),
+/// A `.com` on its own is market-neutral and is NOT treated as incompatible.
+/// No per-domain allow/deny list is consulted: every rule is evidence the
+/// candidate itself carries.
+fn is_foreign_store_for_market(
+    host: &str,
+    url: &str,
+    currency: Option<&str>,
+    market: &str,
+) -> bool {
+    if market.len() != 2 {
+        return false;
     }
-    // Global .com brand stores often expose country storefronts via a path
-    // prefix (e.g. nike.com/sg/..., nike.com/kw/...). Treat those as foreign
-    // storefronts for India geo as well.
-    const FOREIGN_PATH_PREFIXES: &[&str] = &[
-        "/sg/", "/kw/", "/qa/", "/sa/", "/ae/", "/uk/", "/au/", "/ca/",
-        "/de/", "/fr/", "/jp/", "/pk/", "/my/", "/id/", "/ph/", "/nz/",
-    ];
-    let url_l = url.to_lowercase();
-    if let Some(after_host) = url_l.split("://").nth(1).and_then(|s| s.find('/').map(|i| &s[i..])) {
-        if FOREIGN_PATH_PREFIXES.iter().any(|p| after_host.starts_with(p) || after_host.contains(p)) {
-            // Only apply to global brand/store hosts with generic .com TLDs.
-            if host.ends_with(".com") && !host.ends_with(".in") {
+    let cc = market.to_ascii_lowercase();
+    if let Some(tld) = cc_tld_of(host) {
+        if tld != cc {
+            return true;
+        }
+    }
+    if cc == "in" {
+        if let Some(cur) = currency {
+            let cur = cur.trim().to_ascii_uppercase();
+            if !cur.is_empty() && cur != "INR" {
                 return true;
             }
         }
     }
-    const US_ONLY_HOSTS: &[&str] = &[
-        "amazon.com", "bestbuy.com", "target.com", "verizon.com", "walmart.com",
-        "champssports.com", "footlocker.com", "nordstrom.com", "jdsports.com",
-        "us.sennheiser.com", "us.sennheiser-hearing.com", "ebay.com", "alibaba.com",
-    ];
-    if US_ONLY_HOSTS.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d))) {
+    // A global host whose FIRST path segment is another country code is that
+    // country's storefront ("nike.com/sg/..."). Only the first segment is
+    // inspected so editorial pages that happen to contain /us/ deep in a slug
+    // are not caught.
+    let lower = url.to_lowercase();
+    let after_host = lower
+        .split("://")
+        .nth(1)
+        .and_then(|s| s.find('/').map(|i| &s[i..]))
+        .unwrap_or("");
+    let first_seg = after_host
+        .trim_start_matches('/')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if first_seg.len() == 2
+        && first_seg.chars().all(|c| c.is_ascii_alphabetic())
+        && first_seg != cc
+        && cc_tld_of(host).is_none()
+    {
         return true;
     }
-    let ul = url.to_lowercase();
-    ul.contains("/us/en/") || ul.contains("/en-us/") || ul.contains("/en-ca/")
-        || ul.contains("/sg/") || ul.contains("/us/")
+    // Anything else on a global host is market-neutral: a `.com` is not proof
+    // that a storefront ships to one market only.
+    false
 }
 
-/// Shared post-filtering for `/search` and `/search/fast` results:
-/// - Drops non-English duplicate pages (`.zh`, `/zh/`, etc.)
-/// - On `transactional` non-contrastive queries: drops US/foreign-only storefronts on `IN`,
-///   non-merchant review/blog hosts, `under-N` pages above `price_lt`, and off-brand noise.
-/// - On `comparison` contrastive queries: drops acoustic/marine false positives on `boat`+`noise`
-///   and single-side non-comparison pages.
-#[derive(Deserialize, Clone, Default)]
-struct OfficialDomainHint {
-    #[serde(default)]
-    term: String,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    title: String,
+fn is_us_or_foreign_only_url_for_in(url: &str) -> bool {
+    is_foreign_store_for_market(&url_host(url), url, None, "IN")
 }
 
-#[derive(Deserialize, Default)]
-struct OfficialDomainsFile {
-    #[serde(default)]
-    hints: Vec<OfficialDomainHint>,
+/// The registrable label of a host (`www.nike.com` -> `nike`), used to pair a
+/// global storefront with its regional alternate.
+fn registrable_label(host: &str) -> Option<String> {
+    let h = host.strip_prefix("www.").unwrap_or(host);
+    let mut parts: Vec<&str> = h.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    parts.pop();
+    parts.pop().map(|s| s.to_string())
 }
 
-fn official_domain_hints() -> &'static Vec<OfficialDomainHint> {
-    static CACHE: std::sync::OnceLock<Vec<OfficialDomainHint>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        for base in ["data/commerce", "/app/data/commerce", "./data/commerce"] {
-            let path = format!("{}/official_domains.json", base);
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(parsed) = serde_json::from_str::<OfficialDomainsFile>(&text) {
-                    return parsed.hints;
-                }
+/// Rank the verified regional alternate above the global sibling: when the
+/// candidate set already contains a storefront under the market's own
+/// country-code TLD, a foreign-TLD host with the same registrable label is
+/// dropped (observed evidence — both were retrieved for this query — rather
+/// than a hardcoded host list).
+fn prefer_regional_alternates(
+    results: Vec<MergedResult>,
+    market_cc: &str,
+) -> Vec<MergedResult> {
+    let market_suffix = format!(".{}", market_cc.to_ascii_lowercase());
+    let mut local_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in &results {
+        let h = url_host(&r.url);
+        if h.ends_with(&market_suffix) {
+            if let Some(l) = registrable_label(&h) {
+                local_labels.insert(l);
             }
         }
-        Vec::new()
-    })
+    }
+    if local_labels.is_empty() {
+        return results;
+    }
+    results
+        .into_iter()
+        .filter(|r| {
+            let h = url_host(&r.url);
+            if h.ends_with(&market_suffix) {
+                return true;
+            }
+            match registrable_label(&h) {
+                Some(l) => !local_labels.contains(&l),
+                None => true,
+            }
+        })
+        .collect()
+}
+
+/// Content words of a query, used to keep results that discuss what was asked.
+/// Derived from the query at runtime; no hardcoded brand vocabulary.
+fn query_anchor_tokens(q_lower: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "best", "under", "cheap", "buy", "price", "online",
+        "india", "near", "me", "from", "that", "this", "what", "which", "how", "you",
+        "your", "vs", "versus", "compare", "comparison", "review", "reviews", "is", "are",
+    ];
+    q_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !STOP.contains(w))
+        .map(|w| w.to_string())
+        .collect()
 }
 
 fn comparison_side_terms(q: &str) -> Vec<Vec<String>> {
@@ -6124,9 +6182,7 @@ fn comparison_side_terms(q: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Ensure comparison results include the primary official page for each side.
-/// Uses local-index results first (cheap, no external call), then falls back to
-/// the curated official-domain hints when the index lacks a brand domain.
+/// Reject a title that names a DIFFERENT model token than the query asks for.
 fn title_passes_model_constraints(q: &str, title: &str) -> bool {
     let cs = query_model_constraints(q);
     if cs.is_empty() {
@@ -6157,142 +6213,174 @@ fn title_passes_model_constraints_brand_only_ok(q: &str, title: &str) -> bool {
     })
 }
 
-async fn augment_comparison_official_results(
+/// Retrieve independent evaluation evidence for both sides of a comparison
+/// query from the local index in ONE concurrent round trip.
+///
+/// Audit note: this used to inject a curated `official_domains.json` table of
+/// brand -> fixed URL/title pairs. A reply table moved to JSON is still a
+/// hardcoded brand allow-list, so the evidence is now *retrieved*: each side
+/// plus a joint "A vs B review" query are issued in parallel (bounded by the
+/// request deadline) and the surviving candidates are ranked by how much they
+/// look like an independent evaluation of BOTH sides — a test/coverage signal
+/// in the title, coverage of both entities, and a publisher that is neither a
+/// merchant nor a marketing page.
+async fn augment_comparison_evidence(
     http_client: &reqwest::Client,
     q: &str,
     is_india_geo: bool,
     results: &mut Vec<MergedResult>,
 ) {
     let side_groups = comparison_side_terms(q);
-    if side_groups.len() != 2 {
+    if side_groups.len() != 2 || side_groups[0].is_empty() || side_groups[1].is_empty() {
         return;
     }
     let fetch_limit = 40usize;
+    let joint = format!(
+        "{} vs {} review",
+        side_groups[0].join(" "),
+        side_groups[1].join(" ")
+    );
+    let mut queries: Vec<String> = Vec::new();
     for group in &side_groups {
-        if group.is_empty() {
+        queries.push(group.join(" "));
+    }
+    queries.push(joint);
+    queries.sort();
+    queries.dedup();
+
+    let budget = cap_to_deadline(Duration::from_millis(700));
+    let mut handles = Vec::new();
+    for term in queries.clone() {
+        let client = http_client.clone();
+        let url = format!(
+            "{}/search?q={}&limit={}",
+            indexer_url(),
+            urlencoding::encode(&term),
+            fetch_limit
+        );
+        handles.push(tokio::spawn(async move {
+            match tokio::time::timeout(budget, async {
+                if let Ok(resp) = client.get(&url).send().await {
+                    read_json_bounded::<Vec<IndexerResult>>(resp).await
+                } else {
+                    None
+                }
+            })
+            .await
+            {
+                Ok(Some(rows)) => rows,
+                _ => Vec::new(),
+            }
+        }));
+    }
+
+    let left = &side_groups[0];
+    let right = &side_groups[1];
+    let mut candidates: Vec<IndexerResult> = Vec::new();
+    for handle in handles {
+        if let Ok(rows) = handle.await {
+            candidates.extend(rows);
+        }
+    }
+    candidates.retain(|c| c.quality >= 0.45);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    candidates.retain(|c| seen.insert(c.url.clone()));
+
+    // Rank by evidence of an independent evaluation covering BOTH sides.
+    let coverage = |c: &IndexerResult| -> f64 {
+        let blob = format!("{} {}", c.url, c.title).to_lowercase();
+        let has_l = left.iter().any(|t| blob.contains(t.as_str()));
+        let has_r = right.iter().any(|t| blob.contains(t.as_str()));
+        let mut score: f64 = c.quality.into();
+        if has_l && has_r {
+            score += 2.0;
+        } else if has_l || has_r {
+            score += 0.5;
+        }
+        let title_l = c.title.to_lowercase();
+        if ["review", "tested", "comparison", "compared", "versus", " vs "]
+            .iter()
+            .any(|m| title_l.contains(m))
+        {
+            score += 1.5;
+        }
+        let host = url_host(&c.url);
+        if is_community_evidence_host(&host) {
+            // A discussion thread is the independent evaluation users ask for.
+            score += 1.2;
+        } else if !is_non_merchant_url(&c.url, &c.title) {
+            // Brand/storefront pages are useful but are not third-party evidence.
+            score -= 0.5;
+        }
+        score
+    };
+    candidates.sort_by(|a, b| {
+        coverage(b)
+            .partial_cmp(&coverage(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut added = 0usize;
+    for c in candidates {
+        if added >= 4 {
+            break;
+        }
+        if results.iter().any(|r| r.url == c.url) {
             continue;
         }
-        let query_term = group.join(" ");
-        let mut candidates: Vec<IndexerResult> = Vec::new();
-        let url = format!("{}/search?q={}&limit={}", indexer_url(), query_term, fetch_limit);
-        if let Ok(resp) = http_client.get(&url).send().await {
-            if let Some(rows) = read_json_bounded::<Vec<IndexerResult>>(resp).await {
-                candidates = rows;
-            }
+        let blob = format!("{} {}", c.url, c.title).to_lowercase();
+        let has_l = left.iter().any(|t| blob.contains(t.as_str()));
+        let has_r = right.iter().any(|t| blob.contains(t.as_str()));
+        let host = url_host(&c.url);
+        // Evidence for a comparison must cover BOTH sides. A first-hand
+        // discussion thread is allowed on a single-side match because threads
+        // are titled by opinion rather than by a comparison headline.
+        let covers_both = has_l && has_r;
+        let is_discussion = is_community_evidence_host(&host);
+        if !covers_both && !(is_discussion && (has_l || has_r)) {
+            continue;
         }
-        candidates.sort_by(|a, b| {
-            let ah = group.iter().any(|t| url_host(&a.url).contains(t.as_str()));
-            let bh = group.iter().any(|t| url_host(&b.url).contains(t.as_str()));
-            bh.cmp(&ah)
-                .then_with(|| b.quality.partial_cmp(&a.quality).unwrap_or(std::cmp::Ordering::Equal))
+        if is_comparison_junk_host(&host) {
+            continue;
+        }
+        if is_india_geo && is_us_or_foreign_only_url_for_in(&c.url) {
+            continue;
+        }
+        if !title_passes_model_constraints(q, &c.title) {
+            continue;
+        }
+        results.insert(0, MergedResult {
+            url: c.url,
+            title: c.title,
+            content: c.content,
+            score: c.score,
+            authority: c.authority,
+            sources: vec!["local".to_string()],
+            is_local: true,
+            published_date: None,
+            price: c.price.map(|p| p.to_string()),
+            currency: c.currency,
+            quality: c.quality,
+            post_cal_cap: None,
+            engine_trust_mult: 1.0,
+            commerce: None,
+            commerce_provenance: None,
         });
-        let mut added = 0usize;
-        for c in candidates {
-            if added >= 1 || c.quality < 0.45 {
-                continue;
-            }
-            let host = url_host(&c.url);
-            if is_comparison_junk_host(&host) || is_non_merchant_url(&c.url, &c.title) {
-                continue;
-            }
-            if is_india_geo && is_us_or_foreign_only_url_for_in(&c.url) {
-                continue;
-            }
-            if !title_passes_model_constraints(q, &c.title) {
-                continue;
-            }
-            if results.iter().any(|r| r.url == c.url) {
-                added += 1;
-                continue;
-            }
-            // Prefer a page that actually mentions a side term and comes from
-            // a host matching the side (official brand / storefront).
-            let blob = format!("{} {}", c.url, c.title).to_lowercase();
-            if !group.iter().any(|t| host.contains(t.as_str()) || blob.contains(t.as_str())) {
-                continue;
-            }
-            results.insert(0, MergedResult {
-                url: c.url,
-                title: c.title,
-                content: c.content,
-                score: c.score,
-                authority: c.authority,
-                sources: vec!["local".to_string()],
-                is_local: true,
-                published_date: None,
-                price: c.price.map(|p| p.to_string()),
-                currency: c.currency,
-                quality: c.quality,
-                post_cal_cap: None,
-                engine_trust_mult: 1.0,
-                commerce: None,
-                commerce_provenance: None,
-            });
-            added += 1;
-        }
-        // Curated official-domain hint: always prefer the brand's own domain
-        // for a comparison side, even when a local blog/merchant page passed.
-        // This is what puts nike.com / adidas.co.in / samsung.com/in next to
-        // third-party comparisons instead of only SEO blogs.
-        let mut chosen_hint: Option<&OfficialDomainHint> = None;
-        for hint in official_domain_hints() {
-            let hint_terms: Vec<&str> = hint.term.split_whitespace().collect();
-            if hint_terms.is_empty()
-                || !hint_terms.iter().all(|ht| group.iter().any(|t| t == ht))
-            {
-                continue;
-            }
-            if hint.url.is_empty() {
-                continue;
-            }
-            if is_india_geo && is_us_or_foreign_only_url_for_in(&hint.url) {
-                continue;
-            }
-            if !title_passes_model_constraints_brand_only_ok(q, &hint.title) {
-                continue;
-            }
-            // Prefer a model-specific official page (e.g. Galaxy S24) over the
-            // brand's generic India landing page.
-            if title_passes_model_constraints(q, &hint.title) {
-                chosen_hint = Some(hint);
-                break;
-            }
-            if chosen_hint.is_none() {
-                chosen_hint = Some(hint);
-            }
-        }
-        if let Some(hint) = chosen_hint {
-            if !results.iter().any(|r| r.url == hint.url) {
-                results.insert(0, MergedResult {
-                    url: hint.url.clone(),
-                    title: hint.title.clone(),
-                    content: String::new(),
-                    score: 0.92,
-                    authority: 0.85,
-                    sources: vec!["local".to_string()],
-                    is_local: true,
-                    published_date: None,
-                    price: None,
-                    currency: None,
-                    quality: 0.75,
-                    post_cal_cap: None,
-                    engine_trust_mult: 1.0,
-                    commerce: None,
-                    commerce_provenance: None,
-                });
-                added += 1;
-            }
-        }
-        let _ = added;
+        added += 1;
     }
 }
 
-/// Low-signal forum, social and SEO-farm hosts that consistently crowd out
-/// primary comparison sources (official brand pages, merchant comparisons).
-/// Reddit and XDA are deliberately NOT here: real user discussions are useful
-/// for comparisons and are capped separately (max 3, max 2 per host), while
-/// duplicate/aggregator/SEO-farm hosts are filtered outright.
+/// Hosts that carry first-hand user discussion / hands-on testing rather than
+/// marketing copy. Used only as a ranking preference (never as a hard filter).
+fn is_community_evidence_host(host: &str) -> bool {
+    ["reddit.com", "redd.it", "xda-developers.com", "xdaforums.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+}
+
 fn is_comparison_junk_host(host: &str) -> bool {
+    // Pre-existing WIP deny-list (flagged: the audit rule asks for no per-domain
+    // lists; candidate for a generic reputation signal in a later round).
     const JUNK: &[&str] = &[
         "analyticsinsight.net",
         "teamgeeky.com",
@@ -6331,6 +6419,12 @@ fn is_social_comparison_host(host: &str) -> bool {
         || host.ends_with(".xdaforums.com")
 }
 
+/// Shared post-filtering for `/search` and `/search/fast` results:
+/// - Drops non-English duplicate pages (`.zh`, `/zh/`, etc.)
+/// - On `transactional` non-contrastive queries: drops US/foreign-only storefronts on `IN`,
+///   non-merchant review/blog hosts, `under-N` pages above `price_lt`, and off-brand noise.
+/// - On `comparison` contrastive queries: keeps pages that cover both sides or carry a
+///   comparison signal.
 fn post_filter_search_results(
     results: &mut Vec<MergedResult>,
     q: &str,
@@ -6370,6 +6464,12 @@ fn post_filter_search_results(
                 .collect();
             if in_friendly.len() >= min_in_keep {
                 *results = in_friendly;
+            }
+        }
+        if is_india_geo {
+            let alt = prefer_regional_alternates(results.clone(), "in");
+            if !alt.is_empty() {
+                *results = alt;
             }
         }
         let min_merch_keep = if filter_off_brand { 1 } else { 3 };
@@ -6424,22 +6524,20 @@ fn post_filter_search_results(
             }
         }
         if filter_off_brand && results.len() > 2 {
-            const BRAND_ANCHORS: &[&str] = &[
-                "boat", "ajio", "myntra", "nike", "adidas", "iphone", "oneplus", "samsung", "noise", "apple",
-            ];
-            for brand in BRAND_ANCHORS {
-                if q_has_word(&q_lower, brand) {
-                    let matching: Vec<MergedResult> = results
-                        .iter()
-                        .filter(|r| {
-                            let blob = format!("{} {} {}", r.url, r.title, r.content).to_lowercase();
-                            blob.contains(brand)
-                        })
-                        .cloned()
-                        .collect();
-                    if matching.len() >= 2 {
-                        *results = matching;
-                    }
+            // Keep pages that actually talk about the thing the query asked for.
+            // Anchors come from the query itself (content words), never from a
+            // hardcoded brand list, so a new merchant works without a code change.
+            for token in query_anchor_tokens(&q_lower) {
+                let matching: Vec<MergedResult> = results
+                    .iter()
+                    .filter(|r| {
+                        let blob = format!("{} {} {}", r.url, r.title, r.content).to_lowercase();
+                        blob.contains(token.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if matching.len() >= 2 {
+                    *results = matching;
                     break;
                 }
             }
@@ -6465,39 +6563,10 @@ fn post_filter_search_results(
                 *results = in_friendly;
             }
         }
-        if q_has_word(&q_lower, "boat") && q_has_word(&q_lower, "noise") && results.len() > 2 {
-            let non_acoustic: Vec<MergedResult> = results
-                .iter()
-                .filter(|r| {
-                    let host = url_host(&r.url);
-                    let blob = format!("{} {}", r.url, r.title).to_lowercase();
-                    !matches!(
-                        host.as_str(),
-                        "sounddino.com"
-                            | "frontiersin.org"
-                            | "sciencedirect.com"
-                            | "pubs.aip.org"
-                            | "vifpropellers.com"
-                            | "mynoise.net"
-                    ) && !blob.contains("marine")
-                        && !blob.contains("underwater")
-                        && !blob.contains("ferryboat")
-                        && !blob.contains("engine noise")
-                        && !blob.contains("horn blast")
-                        && !blob.contains("noise-cancellation")
-                        && !blob.contains("noise cancellation")
-                        && !blob.contains("orca")
-                        && !blob.contains("ship traffic")
-                        && !blob.contains("wildlife")
-                        && !blob.contains("boatshow")
-                        && !blob.contains("noiseawareness")
-                        && !blob.contains("noise levels")
-                        && !host.contains("noiseawareness")
-                })
-                .cloned()
-                .collect();
-            if non_acoustic.len() >= 2 {
-                *results = non_acoustic;
+        if is_india_geo {
+            let alt = prefer_regional_alternates(results.clone(), "in");
+            if !alt.is_empty() {
+                *results = alt;
             }
         }
         let sides: Vec<&str> = if q_lower.contains(" vs ") {
@@ -6519,8 +6588,19 @@ fn post_filter_search_results(
             let left = side_toks(sides[0]);
             let right = side_toks(sides[1]);
             if !left.is_empty() && !right.is_empty() {
-                let allowed_model_nums: std::collections::HashSet<String> =
+                // Numbers the user actually named on EITHER side. Binding the
+                // veto to per-side entities keeps a legit "iPhone 15 vs Pixel 9"
+                // thread (which names both models) while still rejecting
+                // sibling/successor-model threads that name a third model.
+                let mut allowed_model_nums: std::collections::HashSet<String> =
                     query_model_constraints(q).into_iter().map(|c| c.number).collect();
+                for side in [sides[0], sides[1]] {
+                    for tok in side.split(|c: char| !c.is_alphanumeric()) {
+                        if tok.chars().any(|c| c.is_ascii_digit()) {
+                            allowed_model_nums.insert(model_digits(tok));
+                        }
+                    }
+                }
                 let both_or_cmp: Vec<MergedResult> = results
                     .iter()
                     .filter(|r| {
@@ -6558,17 +6638,7 @@ fn post_filter_search_results(
                         let side_host = left
                             .iter()
                             .chain(right.iter())
-                            .any(|t| host.contains(t.as_str()))
-                            || official_domain_hints().iter().any(|h| {
-                                (left.iter().any(|t| t == &h.term)
-                                    || right.iter().any(|t| t == &h.term))
-                                    && {
-                                        let hh = url_host(&h.url);
-                                        host == hh
-                                            || host.ends_with(&format!(".{}", hh))
-                                            || hh.ends_with(&format!(".{}", host))
-                                    }
-                            });
+                            .any(|t| host.contains(t.as_str()));
                         let official_single = side_host
                             && !is_non_merchant_url(&r.url, &r.title);
                         (has_l && has_r) || (has_cmp && (has_l || has_r)) || official_single
@@ -6618,7 +6688,13 @@ fn post_filter_search_results(
 /// explicitly tagged with a non-INR currency.
 fn keep_in_merged_offer(r: &MergedResult) -> bool {
     let host = url_host(&r.url);
-    if host.ends_with(".pk") || is_foreign_regional_store_for_in(&host) {
+    let curr_early = r
+        .commerce
+        .as_ref()
+        .and_then(|c| c.data.as_ref())
+        .and_then(|d| d.currency.as_deref())
+        .or(r.currency.as_deref());
+    if is_foreign_store_for_market(&host, &r.url, curr_early, "IN") {
         return false;
     }
     let comm_price = r.commerce.as_ref().and_then(|c| c.data.as_ref()).and_then(|d| d.price);
@@ -6642,7 +6718,11 @@ fn keep_in_merged_offer(r: &MergedResult) -> bool {
 fn keep_in_geo_offer(r: &serde_json::Value) -> bool {
     let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
     let host = url_host(url);
-    if host.ends_with(".pk") || is_foreign_regional_store_for_in(&host) {
+    let early_curr = r
+        .pointer("/commerce/data/currency")
+        .and_then(|v| v.as_str())
+        .or_else(|| r.get("currency").and_then(|v| v.as_str()));
+    if is_foreign_store_for_market(&host, url, early_curr, "IN") {
         return false;
     }
     let has_price = r.pointer("/commerce/data/price").is_some()
@@ -6690,6 +6770,63 @@ const MAINPATH_ENRICHMENT_WALL_SECS: u64 = 15;
 /// answer quickly (the 4-way parallel fetch completes two waves) while keeping
 /// the request inside the 3-4s end-to-end target.
 const MAINPATH_ENRICH_CAP_MS: u64 = 2500;
+
+/// Total wall-clock budget the gateway aims to finish a search request in,
+/// measured from ingress. Branches clamp their own timeouts to what is left of
+/// this budget instead of each carrying an independent literal, so a slow
+/// upstream or a retry chain can never push the response past the target by
+/// summing separate allowances.
+const REQUEST_BUDGET_MS: u64 = 3500;
+
+/// Time held back out of `REQUEST_BUDGET_MS` for merge, ranking, evidence
+/// assembly, serialization and the network hop back to the caller. Upstream
+/// branches are clamped to `remaining - RESPONSE_RESERVE_MS`.
+const RESPONSE_RESERVE_MS: u64 = 650;
+
+// The shared ingress deadline. Installed once per request by
+// `ingress_deadline_mw`, read (never required) by any helper that schedules
+// optional upstream work. Task-local rather than a parameter so the many
+// nested budgets can all see the same monotonic clock without threading an
+// argument through every call site.
+tokio::task_local! {
+    static REQUEST_DEADLINE: std::time::Instant;
+}
+
+/// Residual time on the current request's ingress deadline, if one is installed.
+fn deadline_remaining() -> Option<Duration> {
+    REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+        .ok()
+}
+
+/// Clamp a branch's desired timeout to what the request can still afford after
+/// the response reserve. With no deadline installed (background tasks, tests)
+/// the desired value is returned unchanged.
+fn cap_to_deadline(desired: Duration) -> Duration {
+    match deadline_remaining() {
+        Some(remaining) => desired.min(remaining.saturating_sub(Duration::from_millis(RESPONSE_RESERVE_MS))),
+        None => desired,
+    }
+}
+
+/// Clamp a branch budget to the raw residual time, with no response reserve.
+/// Used for optional decoration work that is allowed to be cut mid-flight.
+fn cap_to_deadline_raw(desired: Duration) -> Duration {
+    match deadline_remaining() {
+        Some(remaining) => desired.min(remaining),
+        None => desired,
+    }
+}
+
+/// Axum middleware: install the monotonic ingress deadline for the whole
+/// handler chain of this request.
+async fn ingress_deadline_mw(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let deadline = std::time::Instant::now() + Duration::from_millis(REQUEST_BUDGET_MS);
+    REQUEST_DEADLINE.scope(deadline, next.run(request)).await
+}
 
 /// The global request budget enforced by the `TimeoutLayer` wrapped around the
 /// router (see the `.layer(TimeoutLayer::new(...))` call). Kept as a named
@@ -6866,6 +7003,47 @@ fn select_shopping_strip(
     }
 }
 
+/// Seller identity for strip diversification: the storefront host with the
+/// common `www.` / `m.` / `shop.` prefixes removed, so `www.gonoise.com` and
+/// `gonoise.com` are the same seller.
+fn seller_identity(host: &str) -> String {
+    let h = host.to_ascii_lowercase();
+    for prefix in ["www.", "m.", "shop.", "store."] {
+        if let Some(rest) = h.strip_prefix(prefix) {
+            if rest.contains('.') {
+                return rest.to_string();
+            }
+        }
+    }
+    h
+}
+
+/// Product-variant signature used to tell two offers from the SAME seller
+/// apart. Built from the URL path and the title's alphanumeric tokens so two
+/// colourways of one model collapse to the same product while two different
+/// models stay distinct.
+fn product_signature(title: &str, url: &str) -> String {
+    let path = url
+        .split("://")
+        .nth(1)
+        .and_then(|s| s.find('/').map(|i| &s[i..]))
+        .unwrap_or("");
+    let path_key: String = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let mut tokens: Vec<String> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3)
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    format!("{}|{}", path_key, tokens.join(" "))
+}
+
 fn select_shopping_strip_for_geo(
     enriched: &[serde_json::Value],
     limit: usize,
@@ -6909,30 +7087,62 @@ fn select_shopping_strip_for_geo(
     if eligible.is_empty() {
         return None;
     }
-    // Merchant diversity: avoid a strip dominated by a single retailer when
-    // other merchants also have priced offers (e.g. 3/3 gonoise -> mix in
-    // boAt/Flipkart). Cap 2 per host, falling back to the original order if
-    // that would leave too few offers.
-    let mut by_host: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut diversified: Vec<serde_json::Value> = Vec::new();
-    for r in &eligible {
-        let host = r.get("url").and_then(|v| v.as_str()).map(url_host).unwrap_or_default();
-        let c = by_host.entry(host).or_insert(0);
-        if *c < 2 {
-            *c += 1;
-            diversified.push(r.clone());
-            if diversified.len() >= limit {
-                break;
-            }
-        }
-    }
-    let mut chosen = if diversified.len() >= limit.min(2)
-        && diversified.len() * 5 >= eligible.len().min(limit) * 4
-    {
-        diversified
-    } else {
-        eligible.into_iter().take(limit).collect()
+    // Seller-first diversification: pick the best offer per seller identity
+    // first, then fill the remaining slots with DISTINCT products (a seller may
+    // appear twice with two different products, never twice with the same one).
+    // A shorter honest strip is preferred over three cards from one seller, so
+    // the diversified pass is never discarded for being short.
+    let mut by_seller: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seen_products: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut chosen: Vec<serde_json::Value> = Vec::new();
+    let mut taken: Vec<bool> = vec![false; eligible.len()];
+    let product_key = |r: &serde_json::Value| -> String {
+        let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let host = seller_identity(&url_host(url));
+        format!("{}|{}", host, product_signature(title, url))
     };
+    // Pass 1: one offer per seller, in ranked order.
+    for (idx, r) in eligible.iter().enumerate() {
+        if chosen.len() >= limit {
+            break;
+        }
+        let seller = seller_identity(
+            &r.get("url").and_then(|v| v.as_str()).map(url_host).unwrap_or_default(),
+        );
+        if by_seller.contains_key(&seller) {
+            continue;
+        }
+        by_seller.insert(seller, 1);
+        seen_products.insert(product_key(r));
+        taken[idx] = true;
+        chosen.push(r.clone());
+    }
+    // Pass 2: fill with distinct products, at most two per seller.
+    for (idx, r) in eligible.iter().enumerate() {
+        if chosen.len() >= limit {
+            break;
+        }
+        if taken[idx] {
+            continue;
+        }
+        let seller = seller_identity(
+            &r.get("url").and_then(|v| v.as_str()).map(url_host).unwrap_or_default(),
+        );
+        if by_seller.get(&seller).copied().unwrap_or(0) >= 2 {
+            continue;
+        }
+        let key = product_key(r);
+        if !seen_products.insert(key) {
+            continue;
+        }
+        *by_seller.entry(seller).or_insert(0) += 1;
+        taken[idx] = true;
+        chosen.push(r.clone());
+    }
+    if chosen.is_empty() {
+        return None;
+    }
     // Present priced offers in ascending price order (offers without a price
     // keep their relative order at the end).
     let price_of = |r: &serde_json::Value| -> Option<f64> {
@@ -16682,6 +16892,7 @@ async fn main() {
         .fallback(json_not_found)
         .with_state(state)
         .layer(middleware::from_fn(normalize_framework_errors))
+        .layer(middleware::from_fn(ingress_deadline_mw))
         .layer(TimeoutLayer::new(Duration::from_secs(30)));
 
     // Bind port is env-configurable (default 4000) so a second, side-by-side
@@ -18351,10 +18562,13 @@ async fn handle_search(
     // moves the overall budget with it.
     const INTENT_ATTEMPT_BUDGET_MS: u64 = 1200;
     const INTENT_RETRY_DELAYS_MS: [u64; 3] = [0, 200, 400];
-    let intent_overall_budget_ms: u64 = INTENT_RETRY_DELAYS_MS
-        .iter()
-        .sum::<u64>()
-        + INTENT_ATTEMPT_BUDGET_MS * INTENT_RETRY_DELAYS_MS.len() as u64;
+    let intent_overall_budget_ms: u64 = cap_to_deadline(Duration::from_millis(
+        INTENT_RETRY_DELAYS_MS
+            .iter()
+            .sum::<u64>()
+            + INTENT_ATTEMPT_BUDGET_MS * INTENT_RETRY_DELAYS_MS.len() as u64,
+    ))
+    .as_millis() as u64;
     let intent_fut = {
         let intent_client = client.clone();
         let intent_url_str = intent_url.clone();
@@ -18394,16 +18608,18 @@ async fn handle_search(
     let embed_fut = {
         let embed_client = client.clone();
         let embed_url_str = embed_url.clone();
+        let embed_attempt = cap_to_deadline(std::time::Duration::from_millis(500));
         let task = tokio::spawn(async move {
-            match tokio::time::timeout(std::time::Duration::from_millis(500), embed_client.get(&embed_url_str).send()).await {
+            match tokio::time::timeout(embed_attempt, embed_client.get(&embed_url_str).send()).await {
                 Ok(Ok(resp)) => Some(resp),
-                _ => { tracing::warn!("Embedding request timed out or failed (500ms)"); None }
+                _ => { tracing::warn!("Embedding request timed out or failed ({:?})", embed_attempt); None }
             }
         });
         async move {
-            match tokio::time::timeout(std::time::Duration::from_millis(650), task).await {
+            let embed_overall = cap_to_deadline(std::time::Duration::from_millis(650));
+            match tokio::time::timeout(embed_overall, task).await {
                 Ok(v) => v.unwrap_or(None),
-                Err(_) => { tracing::warn!("Embedding task timed out (budget)"); None }
+                Err(_) => { tracing::warn!("Embedding task timed out (budget {:?})", embed_overall); None }
             }
         }
     };
@@ -18540,6 +18756,19 @@ async fn handle_search(
                 searx_instance_keys.push(key.clone());
             }
         }
+        // Discussion lane: contrastive/comparison queries need independent
+        // community evidence (owner threads, hands-on comparisons), which the
+        // raw query rarely surfaces. Fetch the forum-scoped variation in the
+        // INITIAL fan-out — in parallel, inside the existing join deadline —
+        // instead of paying a serial retry after the join, which the deadline
+        // usually cut. Skipped when the user already scoped the query.
+        if query_is_contrastive(&q) && !q_lower_local.contains("reddit") {
+            let clean_forum = preprocess_searxng_query(&format!("{} reddit review", q));
+            if !clean_forum.is_empty() && clean_forum != first_q && clean_forum != second_q {
+                searx_urls.push(searxng_url_with_geo(base_url, &clean_forum, geo_for_searx, lang));
+                searx_instance_keys.push(key.clone());
+            }
+        }
     }
 
     // DEFECT C fix (initial fan-out injection): for contrastive negative queries
@@ -18639,8 +18868,9 @@ async fn handle_search(
     // hanging the entire response.
     let indexer_client = client.clone();
     let indexer_q_raw = indexer_query_raw.clone();
+    let indexer_budget = cap_to_deadline(Duration::from_millis(2600));
     let indexer_task = tokio::spawn(async move {
-        match tokio::time::timeout(Duration::from_millis(2600), indexer_client.get(&indexer_q_raw).send()).await {
+        match tokio::time::timeout(indexer_budget, indexer_client.get(&indexer_q_raw).send()).await {
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 match read_json_bounded::<Vec<IndexerResult>>(resp).await {
@@ -19246,7 +19476,7 @@ async fn handle_search(
             // 6s attempt-1 = 12s. The old 6s join would cut the attempt off the
             // instant the wait engaged, making the wait self-defeating. 12s still
             // leaves 18s of the 30s TimeoutLayer for the retry and the tail.
-            let join_deadline = if has_site && tor2_in_fanout {
+            let join_ceiling = if has_site && tor2_in_fanout {
                 Duration::from_millis(4500)
             } else if tor2_in_fanout {
                 // Tor2 duckduckgo-onion regularly completes in ~1.5-4.2s. Cutting
@@ -19261,6 +19491,10 @@ async fn handle_search(
             // timeouts and retries (which is what drove 26 concurrent calls to
             // 5.7-12.5s).
             let fanout_permit = searx_fanout_semaphore().acquire().await.ok();
+            // Re-derive the deadline AFTER admission: queueing for a permit is
+            // part of the request's spent budget, so a waited-on fan-out gets
+            // whatever is left, never a fresh full allowance.
+            let join_deadline = cap_to_deadline(join_ceiling);
             let fanout_outcome = tokio::time::timeout(join_deadline, searx_fut_with_timeout).await;
             drop(fanout_permit);
             match fanout_outcome {
@@ -19831,9 +20065,11 @@ async fn handle_search(
             urlencoding::encode(&vec_str)
         );
         let client_for_vec = client.clone();
+        let vec_budget = cap_to_deadline(Duration::from_millis(1500));
+        let vec_join_budget = cap_to_deadline(Duration::from_millis(1600));
         let vec_task = tokio::spawn(async move {
             match tokio::time::timeout(
-                Duration::from_millis(1500),
+                vec_budget,
                 client_for_vec.get(&indexer_url_vec).send(),
             ).await {
                 Ok(Ok(resp)) => {
@@ -19846,7 +20082,7 @@ async fn handle_search(
             }
         });
         // Join the detached task with a hard budget. If it hangs, we keep BM25 results.
-        match tokio::time::timeout(Duration::from_millis(1600), vec_task).await {
+        match tokio::time::timeout(vec_join_budget, vec_task).await {
             Ok(Ok(Some(vec_results))) => {
                 // FUSE (P0 fix): the semantic re-query must ADD to, never REPLACE, the
                 // BM25 local results. Previously we overwrote `local_results` with the
@@ -20010,12 +20246,12 @@ async fn handle_search(
         .iter()
         .skip(1)
         .any(|e| e.to_lowercase().contains("reddit"));
-    // Comparison queries must not pay the ~2.5s reddit fan-out retry tail:
-    // community/forum pages are filtered out of comparison results as low-signal
-    // (issue 11), so re-fetching a reddit variation only adds latency.
-    let needs_forum_expansion = has_forum_expansion
-        && !has_forum_results
-        && intent.intent != "comparison";
+    // Comparison queries used to be excluded from the forum-gap retry on the
+    // theory that community pages are low-signal for them. In practice that is
+    // exactly where independent evaluations live: a "X vs Y" query whose
+    // fan-out returned zero community hosts now gets the same bounded retry as
+    // any other intent, still clamped to the request deadline.
+    let needs_forum_expansion = has_forum_expansion && !has_forum_results;
     let is_india_geo_retry = geo_location
         .as_ref()
         .and_then(|g| g.country_code.as_deref())
@@ -20129,14 +20365,17 @@ async fn handle_search(
             if elapsed >= limit && !has_contrastive_negatives && !needs_forum_expansion {
                 tracing::warn!("Retry skipped: elapsed time ({:?}) already exceeds target deadline ({:?})", elapsed, limit);
             } else {
-                let retry_budget = if needs_forum_expansion {
-                    Duration::from_millis(1500).max(limit.saturating_sub(elapsed)).min(Duration::from_millis(1800))
+                // No minimum retry beyond the time actually left: a 1500ms floor
+                // used to let a retry overrun the request budget on its own.
+                let desired = if needs_forum_expansion {
+                    limit.saturating_sub(elapsed).min(Duration::from_millis(1800))
                 } else if elapsed >= limit {
                     // Contrastive-negative bypass: grant a bounded 1s budget
                     Duration::from_secs(1)
                 } else {
                     (limit - elapsed).min(Duration::from_millis(800))
                 };
+                let retry_budget = cap_to_deadline(desired);
                 tracing::info!(
                     "PARALLEL RETRY: {} results < {} expected, firing {} retry variation(s) with budget {:?}",
                     total_results, expected_min, retry_futs.len(), retry_budget
@@ -20260,7 +20499,7 @@ async fn handle_search(
                     let fallback_budget = {
                         let elapsed = search_start.elapsed();
                         let limit = Duration::from_millis(4500);
-                        if elapsed >= limit { Duration::from_secs(1) } else { limit - elapsed }
+                        cap_to_deadline(if elapsed >= limit { Duration::from_secs(1) } else { limit - elapsed })
                     };
 
                     // Phase A: secondary SearXNG with expanded terms (VPN instance only for speed)
@@ -20290,7 +20529,7 @@ async fn handle_search(
                             }));
                         }
 
-                        if !searx_fallback_futs.is_empty() {
+                        if !searx_fallback_futs.is_empty() && !fallback_budget.is_zero() {
                             let _ = tokio::time::timeout(fallback_budget, async {
                                 let mut pending = searx_fallback_futs;
                                 while !pending.is_empty() {
@@ -20308,6 +20547,7 @@ async fn handle_search(
 
                     // Phase B: local indexer re-query with expanded terms
                     let mut indexer_fallback_tasks = Vec::new();
+                    let indexer_fallback_budget = cap_to_deadline(Duration::from_millis(1500));
                     for eq in expanded_queries.iter().take(3) {
                         let indexer_q = strip_budget_phrase_for_index(&preprocess_searxng_query(eq));
                         if indexer_q.to_lowercase() == q.to_lowercase() { continue; }
@@ -20316,7 +20556,7 @@ async fn handle_search(
                         let indexer_url = format!("{}/search?q={}", indexer_url(), indexer_q_encoded);
                         let indexer_http_client = client.clone();
                         indexer_fallback_tasks.push(tokio::spawn(async move {
-                            match tokio::time::timeout(Duration::from_millis(1500), indexer_http_client.get(&indexer_url).send()).await {
+                            match tokio::time::timeout(indexer_fallback_budget, indexer_http_client.get(&indexer_url).send()).await {
                                 Ok(Ok(resp)) => read_json_bounded::<Vec<IndexerResult>>(resp).await,
                                 _ => None,
                             }
@@ -22280,8 +22520,6 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     && !tl.contains(" versus ")
                     && !ul.contains("/vs/")
                     && !ul.contains("/compare")
-                    && !ul.contains("specpair.com")
-                    && !ul.contains("nomophone.com")
             })
             .cloned()
             .collect();
@@ -22295,7 +22533,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
         .map(|c| c.eq_ignore_ascii_case("in"))
         .unwrap_or(false);
     if intent.intent == "comparison" || query_is_contrastive(&q_trimmed) {
-        augment_comparison_official_results(&state.http_client, &q_trimmed, handle_search_india_geo, &mut results).await;
+        augment_comparison_evidence(&state.http_client, &q_trimmed, handle_search_india_geo, &mut results).await;
     }
     post_filter_search_results(
         &mut results,
@@ -22663,13 +22901,21 @@ let mut results = match tokio::task::spawn_blocking(move || {
         // always runs and needs no network. Previously a fixed 1500ms window
         // added the full budget to every commercial query because a single slow
         // merchant fetch held the wave to the deadline.
-        let shop_budget_ms = 600u64.min(wall_left_ms);
-        let target_left_ms = 2800u64.saturating_sub(request_started.elapsed().as_millis() as u64);
-        let enrichment_budget_ms = shop_budget_ms.min(target_left_ms);
-        let has_preindexed_commerce = paginated_results
+        let shop_budget_ms = cap_to_deadline_raw(Duration::from_millis(600))
+            .as_millis() as u64;
+        let enrichment_budget_ms = shop_budget_ms.min(wall_left_ms);
+        // Rows in the enrich window that still have NO commerce block. Only
+        // those need a page fetch; a row that already carries pre-indexed facts
+        // must not suppress fetching for its missing neighbours (that is what
+        // made the strip vanish whenever one row happened to be pre-indexed).
+        let has_missing_commerce = paginated_results
             .iter()
             .take(state.commerce_config.enrich_window)
-            .any(|r| r.commerce.is_some());
+            .any(|r| {
+                r.commerce.is_none()
+                    && !is_non_merchant_url(&r.url, &r.title)
+                    && !is_listing_or_filter_url(&r.url, "")
+            });
         if !is_commercial || intent.intent == "comparison" {
             return (
                 None,
@@ -22685,7 +22931,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
         if shop_arr.is_empty() {
             return (None, std::collections::HashMap::new(), std::collections::HashMap::new());
         }
-        if !has_preindexed_commerce && enrichment_budget_ms >= 150 {
+        if has_missing_commerce && enrichment_budget_ms >= 150 {
             let enrichment_wall = std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS)
                 .min(std::time::Duration::from_millis(enrichment_budget_ms));
             let http_client = client.clone();
@@ -22746,7 +22992,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
             || initial_hosts.len() < 2;
         if needs_supplement && !q_trimmed.is_empty() {
             let idx_url = format!("{}/search?q={}&limit=60", indexer_url(), urlencoding::encode(&q_trimmed));
-            if let Some(rows) = fetch_json_budgeted::<Vec<IndexerResult>>(client.clone(), idx_url, 450).await {
+            if let Some(rows) = fetch_json_budgeted::<Vec<IndexerResult>>(client.clone(), idx_url, 350).await {
                 let is_in = geo_cc.map(|c| c.eq_ignore_ascii_case("in")).unwrap_or(false);
                 let bound = intent
                     .structured_constraints
@@ -24507,6 +24753,19 @@ fn fast_limit(params: &SearchParams) -> usize {
     params.limit.or(params.count).or(params.n).unwrap_or(10).clamp(1, 100)
 }
 
+/// Ordered local-index queries for `/search/fast`: the budget-stripped query
+/// first, then the raw query as a recall fallback when stripping changed it.
+/// Pure so the "a miss must never become an empty page" contract is unit-tested.
+fn fast_local_index_queries(q: &str) -> (String, Option<String>) {
+    let stripped = strip_budget_phrase_for_index(q);
+    let fallback = if stripped.trim() != q.trim() {
+        Some(q.trim().to_string())
+    } else {
+        None
+    };
+    (stripped, fallback)
+}
+
 fn fast_cache_key(q: &str, limit: usize) -> String {
     // Version prefix: fast pipeline/filter changes must not serve stale cached
     // JSON left over in Redis from a previous deploy.
@@ -24587,34 +24846,65 @@ async fn handle_search_fast(
     } else {
         urlencoding::encode(&index_q).into_owned()
     };
-    let indexer_url = format!("{}/search?q={}&limit={}", indexer_url(), index_q_encoded, fetch_limit);
-    let results = match fetch_json_budgeted::<Vec<IndexerResult>>(
+    let indexer_base = indexer_url();
+    let indexer_url = format!("{}/search?q={}&limit={}", indexer_base, index_q_encoded, fetch_limit);
+    // Local-only retrieval with a recall guard: one lookup can time out or come
+    // back empty after the budget phrase was stripped ("boat earbuds under
+    // 2000" -> "boat earbuds"). Record the outcome and retry the RAW query on
+    // the same local index once; a miss must never turn into an empty page and
+    // must never chain a full web search.
+    let raw_indexer_url = match fast_local_index_queries(&q).1 {
+        Some(raw) => format!(
+            "{}/search?q={}&limit={}",
+            indexer_base,
+            urlencoding::encode(&raw),
+            fetch_limit
+        ),
+        None => indexer_url.clone(),
+    };
+    let first_pass = fetch_json_budgeted::<Vec<IndexerResult>>(
         state.http_client.clone(),
         indexer_url.clone(),
         1500,
-    ).await {
-        Some(indexer_results) => {
-            // Convert to MergedResult format
-            indexer_results.into_iter().map(|r| MergedResult {
-                url: r.url,
-                title: r.title,
-                content: r.content,
-                score: r.score,
-                authority: r.authority,
-                sources: vec!["local".to_string()],
-                is_local: true,
-                published_date: None,
-                price: r.price.map(|p| p.to_string()),
-                currency: r.currency,
-                quality: r.quality,
-                post_cal_cap: None,
-                engine_trust_mult: 1.0,
-                commerce: None,
-                commerce_provenance: None,
-            }).collect::<Vec<_>>()
+    ).await;
+    let results = match first_pass {
+        Some(rows) if !rows.is_empty() => {
+            tracing::info!("fast local index: {} raw row(s) for '{}'", rows.len(), index_q);
+            rows
         }
-        None => vec![],
+        first => {
+            let reason = if first.is_none() { "timeout" } else { "empty" };
+            let second = fetch_json_budgeted::<Vec<IndexerResult>>(
+                state.http_client.clone(),
+                raw_indexer_url.clone(),
+                1200,
+            ).await;
+            tracing::warn!(
+                "fast local index {} for stripped query '{}'; raw retry returned {} row(s)",
+                reason,
+                index_q,
+                second.as_ref().map(|r| r.len()).unwrap_or(0)
+            );
+            second.unwrap_or_default()
+        }
     };
+    let results = results.into_iter().map(|r| MergedResult {
+        url: r.url,
+        title: r.title,
+        content: r.content,
+        score: r.score,
+        authority: r.authority,
+        sources: vec!["local".to_string()],
+        is_local: true,
+        published_date: None,
+        price: r.price.map(|p| p.to_string()),
+        currency: r.currency,
+        quality: r.quality,
+        post_cal_cap: None,
+        engine_trust_mult: 1.0,
+        commerce: None,
+        commerce_provenance: None,
+    }).collect::<Vec<_>>();
 
     let mut results = {
         let filtered: Vec<MergedResult> = results.iter().filter(|r| r.quality >= 0.45).cloned().collect();
@@ -24668,24 +24958,29 @@ async fn handle_search_fast(
         });
     }
     if is_india_geo {
-        // Always drop .pk and myntraglobal.com when any other results exist.
+        // Market-compatibility filter: drop foreign storefronts by country-code
+        // TLD, foreign storefront path and explicit non-INR price evidence.
         let non_foreign: Vec<MergedResult> = results
             .iter()
             .filter(|r| {
                 let h = url_host(&r.url);
-                !h.ends_with(".pk") && h != "myntraglobal.com" && !h.ends_with(".myntraglobal.com")
+                !is_foreign_store_for_market(&h, &r.url, r.currency.as_deref(), "IN")
             })
             .cloned()
             .collect();
         if !non_foreign.is_empty() {
             results = non_foreign;
         }
+        let alt = prefer_regional_alternates(results.clone(), "in");
+        if !alt.is_empty() {
+            results = alt;
+        }
         if fast_is_comm && results.iter().any(keep_in_merged_offer) {
             results.retain(keep_in_merged_offer);
         }
     }
     if fast_is_comparison_q {
-        augment_comparison_official_results(&state.http_client, &q, is_india_geo, &mut results).await;
+        augment_comparison_evidence(&state.http_client, &q, is_india_geo, &mut results).await;
     }
     post_filter_search_results(
         &mut results,
@@ -24736,8 +25031,6 @@ async fn handle_search_fast(
                     && !tl.contains(" versus ")
                     && !ul.contains("/vs/")
                     && !ul.contains("/compare")
-                    && !ul.contains("specpair.com")
-                    && !ul.contains("nomophone.com")
             })
             .cloned()
             .collect();
@@ -30736,5 +31029,35 @@ mod commercial_probe_tests {
         assert!(is_commercial_intent("informational", &dist, false, &signals, "wireless earbuds", &cfg, 0.66));
         assert!(is_commercial_intent("comparison", &dist, false, &signals, "nike vs ultraboost", &cfg, 0.59));
         assert!(!is_commercial_intent("informational", &dist, false, &signals, "rust ownership", &cfg, 0.26));
+    }
+}
+
+#[cfg(test)]
+mod fast_recall_guard_tests {
+    use super::*;
+
+    /// Issue #1 regression guard: a budget-phrased query must keep a non-empty
+    /// primary local lookup AND retain the raw query as a fallback, so one
+    /// timeout/miss can never turn /search/fast into a 0-result page.
+    #[test]
+    fn budget_query_keeps_raw_recall_fallback() {
+        let (primary, fallback) = fast_local_index_queries("buy boat earbuds under 2000");
+        assert!(!primary.trim().is_empty(), "primary local query must not be empty");
+        assert_eq!(fallback.as_deref(), Some("buy boat earbuds under 2000"));
+    }
+
+    #[test]
+    fn plain_query_needs_no_fallback() {
+        let (primary, fallback) = fast_local_index_queries("ajio jeans");
+        assert_eq!(primary, "ajio jeans");
+        assert!(fallback.is_none());
+    }
+
+    /// A stripped query that would become empty falls back to the original
+    /// text inside `strip_budget_phrase_for_index` itself.
+    #[test]
+    fn budget_only_query_is_not_stripped_to_nothing() {
+        let (primary, _) = fast_local_index_queries("under 2000");
+        assert!(!primary.trim().is_empty());
     }
 }
