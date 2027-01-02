@@ -18562,14 +18562,15 @@ async fn handle_search(
             alt_variants.push(format!("{} alternatives", n));
             if alt_variants.len() >= 6 { break; }
         }
-        let geo_for_searx = if query_is_contrastive(&q) { None } else { geo_location.as_ref() };
-    for (i, base_url) in searx_base_urls.iter().enumerate() {
+        // Alternative-variant fan-out: contrastive queries drop the geo hint
+        // (mirrors the main fan-out above).
+        for (i, base_url) in searx_base_urls.iter().enumerate() {
             let key = searx_base_keys[i].clone();
             for v in &alt_variants {
                 let clean_v = preprocess_searxng_query(v);
                 let clean_q_outer = preprocess_searxng_query(&q);
                 if !clean_v.is_empty() && clean_v != clean_q_outer {
-                    searx_urls.push(searxng_url_with_geo(base_url, &clean_v, geo_location.as_ref(), lang));
+                    searx_urls.push(searxng_url_with_geo(base_url, &clean_v, None, lang));
                     searx_instance_keys.push(key.clone());
                 }
             }
