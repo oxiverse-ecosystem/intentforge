@@ -24579,43 +24579,130 @@ async fn handle_search_fast(
 
     // Query local index only — no network calls except to indexer.
     // Over-fetch before the quality gate so filtering low-quality hits doesn't shortchange `limit`.
-    let fetch_limit = (limit * 2).max(20).min(100);
-    let indexer_url = format!("{}/search?q={}&limit={}", indexer_url(), q_encoded, fetch_limit);
-    let results = match state.http_client.get(&indexer_url).send().await {
-        Ok(resp) => {
-            match read_json_bounded::<Vec<IndexerResult>>(resp).await {
-                Some(indexer_results) => {
-                    // Convert to MergedResult format
-                    indexer_results.into_iter().map(|r| MergedResult {
-                        url: r.url,
-                        title: r.title,
-                        content: r.content,
-                        score: r.score,
-                        authority: r.authority,
-                        sources: vec!["local".to_string()],
-                        is_local: true,
-                        published_date: None,
-                        price: r.price.map(|p| p.to_string()),
-                        currency: r.currency,
-                        quality: r.quality,
-                        post_cal_cap: None,
-                        engine_trust_mult: 1.0,
-                        commerce: None,
-                        commerce_provenance: None,
-                    }).collect::<Vec<_>>()
-                }
-                None => vec![]
-            }
+    let fetch_limit = (limit * 4).max(40).min(100);
+    let index_q = strip_budget_phrase_for_index(&q);
+    let index_q_encoded = if index_q == q {
+        q_encoded.as_ref().to_string()
+    } else {
+        urlencoding::encode(&index_q).into_owned()
+    };
+    let indexer_url = format!("{}/search?q={}&limit={}", indexer_url(), index_q_encoded, fetch_limit);
+    let results = match fetch_json_budgeted::<Vec<IndexerResult>>(
+        state.http_client.clone(),
+        indexer_url.clone(),
+        1500,
+    ).await {
+        Some(indexer_results) => {
+            // Convert to MergedResult format
+            indexer_results.into_iter().map(|r| MergedResult {
+                url: r.url,
+                title: r.title,
+                content: r.content,
+                score: r.score,
+                authority: r.authority,
+                sources: vec!["local".to_string()],
+                is_local: true,
+                published_date: None,
+                price: r.price.map(|p| p.to_string()),
+                currency: r.currency,
+                quality: r.quality,
+                post_cal_cap: None,
+                engine_trust_mult: 1.0,
+                commerce: None,
+                commerce_provenance: None,
+            }).collect::<Vec<_>>()
         }
-        Err(_) => vec![]
+        None => vec![],
     };
 
     let mut results = {
         let filtered: Vec<MergedResult> = results.iter().filter(|r| r.quality >= 0.45).cloned().collect();
         if filtered.is_empty() { results } else { filtered }
     };
-    if is_fast_commercial && is_india_geo {
-        results.retain(keep_in_merged_offer);
+    let mut fast_intent = fallback_intent(&q);
+    apply_search_intent_overrides(&mut fast_intent, &q, &state.exact_model_config);
+    if fast_intent.intent == "informational" && fast_intent.confidence < 0.50 {
+        let is_question = q_lower.starts_with("what ")
+            || q_lower.starts_with("how ")
+            || q_lower.starts_with("why ")
+            || q_lower.starts_with("who ")
+            || q_lower.starts_with("when ")
+            || q_lower.starts_with("where ");
+        let has_info_marker = [
+            "tutorial", "docs", "guide", "explained", "overview", "wiki",
+            "definition", "meaning", "paper", "arxiv", "code", "syntax",
+            "error", "review", "reviews", "vs", "versus", "compare",
+            "comparison", "history", "specs", "specification",
+        ]
+        .iter()
+        .any(|m| q_has_word(&q_lower, m));
+        if !is_question && !has_info_marker {
+            let matches_merchant = state.affiliate_ctx.programs.iter().any(|p| {
+                p.enabled
+                    && p.host_suffix
+                        .as_deref()
+                        .and_then(|s| s.trim_end_matches('.').split('.').next())
+                        .map(|brand| brand.len() >= 3 && q_has_word(&q_lower, brand))
+                        .unwrap_or(false)
+            });
+            let matches_product = state.commerce_signals.has_transactional_keyword(&q_lower)
+                || is_exact_model_query(&q_lower, &state.exact_model_config);
+            if matches_merchant || matches_product {
+                fast_intent.intent = "transactional".to_string();
+                fast_intent.confidence = fast_intent.confidence.max(0.70);
+            }
+        }
+    }
+    let fast_is_comparison_q = fast_intent.intent == "comparison" || query_is_contrastive(&q_lower);
+    let fast_is_comm = !fast_is_comparison_q
+        && (is_fast_commercial || fast_intent.intent == "transactional");
+    if fast_is_comm {
+        // Prefer indexed products carrying an explicit price over unpriced
+        // category/search pages so fast shopping queries surface offers.
+        results.sort_by_key(|r| {
+            let has_price = r.price.as_deref().and_then(|p| p.parse::<f64>().ok())
+                .map(|v| v > 0.0)
+                .unwrap_or(false);
+            if has_price { 0u8 } else { 1u8 }
+        });
+    }
+    if is_india_geo {
+        // Always drop .pk and myntraglobal.com when any other results exist.
+        let non_foreign: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let h = url_host(&r.url);
+                !h.ends_with(".pk") && h != "myntraglobal.com" && !h.ends_with(".myntraglobal.com")
+            })
+            .cloned()
+            .collect();
+        if !non_foreign.is_empty() {
+            results = non_foreign;
+        }
+        if fast_is_comm && results.iter().any(keep_in_merged_offer) {
+            results.retain(keep_in_merged_offer);
+        }
+    }
+    if fast_is_comparison_q {
+        augment_comparison_official_results(&state.http_client, &q, is_india_geo, &mut results).await;
+    }
+    post_filter_search_results(
+        &mut results,
+        &q,
+        if fast_is_comparison_q { "comparison" } else { fast_intent.intent.as_str() },
+        None,
+        is_india_geo,
+        true,
+    );
+    if fast_is_comm && results.len() > 3 {
+        let merchant_only: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| !is_non_merchant_url(&r.url, &r.title))
+            .cloned()
+            .collect();
+        if merchant_only.len() >= 3 {
+            results = merchant_only;
+        }
     }
     // Model-exactness filter so /search/fast does not surface wrong-model pages
     // from the local index (mirrors the /search post-calibration cap).
@@ -24628,6 +24715,7 @@ async fn handle_search_fast(
                 fast_model_cs
                     .iter()
                     .all(|c| title_model_satisfies(&tt, c) != Some(false))
+                    || title_passes_model_constraints_brand_only_ok(&q, &r.title)
             })
             .cloned()
             .collect();
@@ -24635,8 +24723,28 @@ async fn handle_search_fast(
             results = filtered;
         }
     }
+    // On non-contrastive transactional queries (e.g. "iphone 15"), suppress
+    // comparison/spec-aggregator pages in /search/fast when enough results remain.
+    if fast_intent.intent == "transactional" && !query_is_contrastive(&q) && results.len() > 3 {
+        let filtered: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let tl = r.title.to_lowercase();
+                let ul = r.url.to_lowercase();
+                !tl.contains(" vs ")
+                    && !tl.contains(" versus ")
+                    && !ul.contains("/vs/")
+                    && !ul.contains("/compare")
+                    && !ul.contains("specpair.com")
+                    && !ul.contains("nomophone.com")
+            })
+            .cloned()
+            .collect();
+        if filtered.len() >= 2 {
+            results = filtered;
+        }
+    }
     results.truncate(limit);
-    let fast_intent = fallback_intent(&q);
     let mut response = serde_json::json!({
         "source": "local",
         "intent": fast_intent.intent,
@@ -24645,6 +24753,31 @@ async fn handle_search_fast(
         "results": results,
         "count": results.len(),
     });
+    if fast_is_comparison_q {
+        let sides = comparison_side_terms(&q);
+        if sides.len() == 2 {
+            let mut vs = serde_json::Map::new();
+            vs.insert("aspects".to_string(), serde_json::json!([]));
+            let mut left = serde_json::Map::new();
+            left.insert(
+                "name".to_string(),
+                serde_json::json!(sides[0].first().cloned().unwrap_or_default()),
+            );
+            let mut right = serde_json::Map::new();
+            right.insert(
+                "name".to_string(),
+                serde_json::json!(sides[1].first().cloned().unwrap_or_default()),
+            );
+            vs.insert("left".to_string(), serde_json::Value::Object(left));
+            vs.insert("right".to_string(), serde_json::Value::Object(right));
+            response["versus"] = serde_json::Value::Object(vs);
+        }
+        response["structured_constraints"] = serde_json::json!({
+            "positive": [q.trim()],
+            "negative": [],
+            "entities": [],
+        });
+    }
 
     // Cache raw undecorated response for 5 minutes
     let response_json = serde_json::to_string(&response).unwrap_or_default();
