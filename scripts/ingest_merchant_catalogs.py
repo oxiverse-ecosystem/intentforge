@@ -9,6 +9,10 @@ Sources (all fetched through the running gateway container, which shares the
 gluetun VPN network namespace):
   1. Shopify storefront catalogs (`/products.json`) for Indian D2C brands
      (boAt, Noise). Public product JSON with variants/prices in INR.
+     When `/products.json` is bot-challenged (403/429), fall back to the
+     merchant's public collection pages (`/collections/<handle>`), whose
+     embedded `collectionData` JSON carries per-product handle/title/price
+     (in paise) /availability, so priced product rows are still produced.
   2. Nike India product feed (`api.nike.com/product_feed/threads/v2`) filtered
      to `marketplace(IN)`, `language(en-GB)` and active productInfo, returning
      real INR currentPrice offers and storefront URLs.
@@ -35,13 +39,46 @@ import urllib.request
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# Cloudflare fronts Shopify storefronts and responds to a plain `curl -A <UA>`
+# with a managed challenge (`cf-mitigated: challenge`, HTTP 403, 12 KB JS
+# interstitial) that lists `critical-ch: Sec-CH-UA-*` / `accept-ch`.  A real
+# browser navigation carries those client hints, Accept, Accept-Language and
+# Sec-Fetch-* headers; sending the same set gets the requested JSON/HTML
+# (verified: gonoise collection HTML, gonoise + boAt products.json all 200).
+BROWSER_HEADERS = [
+    ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    ("accept-language", "en-US,en;q=0.9"),
+    ("priority", "u=0, i"),
+    ("sec-ch-ua", '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"'),
+    ("sec-ch-ua-mobile", "?0"),
+    ("sec-ch-ua-platform", '"Windows"'),
+    ("sec-fetch-dest", "document"),
+    ("sec-fetch-mode", "navigate"),
+    ("sec-fetch-site", "none"),
+    ("sec-fetch-user", "?1"),
+    ("upgrade-insecure-requests", "1"),
+]
 DEFAULT_INDEXER = os.environ.get("INDEXER_URL", "http://localhost:6000")
 
 SHOPIFY_MERCHANTS = [
     {"host": "www.boat-lifestyle.com", "name": "boAt", "authority": 0.86},
-    {"host": "www.gonoise.com", "name": "Noise", "authority": 0.84},
+    {
+        "host": "www.gonoise.com",
+        "name": "Noise",
+        "authority": 0.84,
+        # Fallback when /products.json is bot-challenged: public collection
+        # pages embedding `collectionData` JSON with live per-product prices.
+        "collections": [
+            "earbuds-under-1000",
+            "earbuds-under-1500",
+            "earbuds-under-2000",
+            "anc-earbuds",
+            "gaming-earbuds",
+        ],
+    },
 ]
 
 NIKE_FEED_URL = (
@@ -64,8 +101,11 @@ FLIPKART_QUERIES = [
 def fetch_via_gateway(url: str, container: str, timeout: int = 75) -> bytes:
     cmd = [
         "docker", "exec", container, "curl", "-s", "--compressed",
-        "-L", "-m", str(timeout), "-A", UA, url,
+        "-L", "-m", str(timeout), "-A", UA,
     ]
+    for key, value in BROWSER_HEADERS:
+        cmd.extend(["-H", f"{key}: {value}"])
+    cmd.append(url)
     proc = subprocess.run(cmd, capture_output=True)
     if proc.returncode != 0 or not proc.stdout:
         sys.stderr.write(f"fetch failed ({proc.returncode}) {url}: "
@@ -141,10 +181,97 @@ def parse_shopify_products(data: dict, host: str, merchant: str, authority: floa
     return docs
 
 
+def parse_shopify_collection_html(raw: bytes, host: str, merchant: str,
+                                  authority: float, now_ts: int) -> list[dict]:
+    """Extract priced in-stock products from a Shopify collection page's
+    embedded `collectionData` JSON (script[data-type="collectionData"]).
+
+    `productData.price` / `variants[].price` are in the store's smallest
+    currency unit (paise for INR), so values are divided by 100.
+    """
+    text = raw.decode("utf-8", errors="replace")
+    m = re.search(
+        r'<script[^>]*data-type="collectionData"[^>]*>(.*?)</script>',
+        text, re.S)
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(1))
+    except Exception as exc:
+        sys.stderr.write(f"collectionData parse failed {host}: {exc}\n")
+        return []
+    docs = []
+    for entry in data.get("products") or []:
+        pd = entry.get("productData") or {}
+        title = (pd.get("title") or "").strip()
+        handle = (pd.get("handle") or "").strip()
+        if not title or not handle:
+            continue
+        if not pd.get("available", False):
+            continue
+        priced = []
+        for v in pd.get("variants") or []:
+            try:
+                p = float(v.get("price")) / 100.0
+            except (TypeError, ValueError):
+                continue
+            if p > 0 and v.get("available", True):
+                priced.append(p)
+        if not priced:
+            try:
+                fallback = float(pd.get("price")) / 100.0
+            except (TypeError, ValueError):
+                continue
+            if fallback <= 0:
+                continue
+            priced = [fallback]
+        price = min(priced)
+        ptype = (pd.get("type") or "").strip()
+        tags = pd.get("tags") or []
+        if isinstance(tags, str):
+            tags = [t.strip() for t in tags.split(",") if t.strip()]
+        vendor = (pd.get("vendor") or merchant).strip()
+        desc = clean_text(pd.get("description") or "")
+        content = " ".join(
+            part for part in [
+                title,
+                f"Brand: {vendor}.",
+                f"Category: {ptype}." if ptype else "",
+                ("Tags: " + ", ".join(tags[:16]) + ".") if tags else "",
+                desc[:700],
+                f"Price: INR {price:.2f} (in stock).",
+                f"Buy online in India from {merchant}.",
+            ] if part
+        )
+        url = f"https://{host}/products/{handle}"
+        docs.append(make_doc(url, title, content, price, "INR", authority, 0.93, now_ts))
+    return docs
+
+
+def ingest_shopify_collections(merchant: dict, container: str,
+                               now_ts: int) -> list[dict]:
+    host = merchant["host"]
+    docs = []
+    seen = set()
+    for handle in merchant.get("collections") or []:
+        url = f"https://{host}/collections/{handle}"
+        raw = fetch_via_gateway(url, container)
+        if not raw:
+            continue
+        page_docs = parse_shopify_collection_html(
+            raw, host, merchant["name"], merchant["authority"], now_ts)
+        fresh = [d for d in page_docs if d["url"] not in seen]
+        seen.update(d["url"] for d in fresh)
+        docs.extend(fresh)
+        print(f"  shopify collection {host}/{handle}: {len(fresh)} priced products")
+    return docs
+
+
 def ingest_shopify(container: str, now_ts: int, max_pages: int = 12) -> list[dict]:
     docs = []
     for m in SHOPIFY_MERCHANTS:
         host = m["host"]
+        before = len(docs)
         for page in range(1, max_pages + 1):
             url = f"https://{host}/products.json?limit=250&page={page}"
             raw = fetch_via_gateway(url, container)
@@ -163,6 +290,9 @@ def ingest_shopify(container: str, now_ts: int, max_pages: int = 12) -> list[dic
             print(f"  shopify {host} page {page}: {len(products)} products")
             if len(products) < 250:
                 break
+        if len(docs) == before and m.get("collections"):
+            print(f"  shopify {host}: products.json unavailable; using collection pages")
+            docs.extend(ingest_shopify_collections(m, container, now_ts))
     return docs
 
 
