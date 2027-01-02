@@ -1308,6 +1308,49 @@ fn extract_constraints(query: &str) -> Constraints {
         }
     }
 
+    // ── Phase 6: Product model pairs (name + model number) ──
+    //
+    // "iPhone 15" is one product-model phrase, not a budget figure. Collapse
+    // it into a single positive phrase + Target entity so downstream matching
+    // requires both tokens and the bare number is not left as a spec term.
+    // Quantities after budget words ("boat under 2000") are excluded.
+    {
+        const BUDGET_PREFIXES: &[&str] = &[
+            "under", "below", "less", "above", "over", "upto", "up", "around",
+            "for", "budget", "price", "rs", "inr", "cheap", "within", "max", "min",
+            "between", "from", "to", "than",
+        ];
+        let raw_words: Vec<String> = q_lower
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for i in 0..raw_words.len().saturating_sub(1) {
+            let a = &raw_words[i];
+            let b = &raw_words[i + 1];
+            let is_name = a.len() >= 2 && a.chars().any(|c| c.is_ascii_alphabetic());
+            let is_model_num =
+                !b.is_empty() && b.len() <= 5 && b.chars().all(|c| c.is_ascii_digit());
+            if !is_name || !is_model_num {
+                continue;
+            }
+            if i > 0 && BUDGET_PREFIXES.contains(&raw_words[i - 1].as_str()) {
+                continue;
+            }
+            let phrase = format!("{} {}", a, b);
+            if !positive.iter().any(|p| p == &phrase) {
+                positive.push(phrase.clone());
+            }
+            positive.retain(|p| p != a && p != b);
+            if !entities.iter().any(|e| e.text == phrase) {
+                entities.push(QueryEntity {
+                    text: phrase,
+                    role: EntityRole::Target,
+                });
+            }
+        }
+    }
+
     // Deduplicate
     positive.sort();
     positive.dedup();
@@ -2574,11 +2617,9 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                     let (a, b) = (parts[0], parts[1]);
                     let a_d = disambiguate_comparison_entity(a, &q_lower);
                     let b_d = disambiguate_comparison_entity(b, &q_lower);
-                    expansions.push(format!("{} {} comparison", a_d, b_d));
-                    expansions.push(format!("{} compared to {}", a_d, b_d));
-                    expansions.push(format!("{} vs {} reddit", a_d, b_d));
                     // Brand-qualified variation for names that collide with a
-                    // common English word ("noise", "boat") so the engine
+                    // common English word ("noise", "boat") placed early (within
+                    // the gateway's 3-variation retry window) so the engine
                     // resolves the brand and not e.g. noise cancellation.
                     let a_q = ambiguous_brand_qualify(&a_d);
                     let b_q = ambiguous_brand_qualify(&b_d);
@@ -2589,6 +2630,9 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                             b_q.unwrap_or_else(|| b_d.clone())
                         ));
                     }
+                    expansions.push(format!("{} {} comparison", a_d, b_d));
+                    expansions.push(format!("{} vs {} reddit", a_d, b_d));
+                    expansions.push(format!("{} compared to {}", a_d, b_d));
                     if let Some(year) = extract_year(&q_lower) {
                         expansions.push(format!("{} vs {} {}", a_d, b_d, year));
                     }
@@ -2618,6 +2662,7 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                     // Whole-set comparison variations.
                     let joined = entities.join(" ");
                     expansions.push(ctx(format!("{} comparison", joined)));
+                    expansions.push(ctx(format!("{} reddit", joined)));
                     if let Some(year) = extract_year(&q_lower) {
                         expansions.push(ctx(format!("{} comparison {}", joined, year)));
                     }
@@ -2713,6 +2758,11 @@ fn expand_queries(query: &str, intent: &str, confidence: f32, brand_hint: bool, 
                 if core_str.contains("release") || core_str.contains("version") {
                     expansions.push(format!("{} changelog", core_str));
                 }
+            }
+        }
+        "transactional" => {
+            if words.iter().any(|w| *w == "boat") && !q_lower.contains("yacht") && !q_lower.contains("sale") {
+                expansions.push(q.replace("boat", "boAt earbuds"));
             }
         }
         "navigational" => {
