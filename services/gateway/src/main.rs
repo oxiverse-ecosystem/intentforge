@@ -31017,10 +31017,13 @@ mod round5_market_and_latency_tests {
         let desired = Duration::from_millis(600);
         // No deadline installed (tests / background tasks): unchanged.
         assert_eq!(post_assembly_budget(desired), desired);
-        // 400ms left minus the 150ms serialization reserve.
+        // 400ms left minus the 150ms serialization reserve. A little wall time
+        // elapses between building `future` and reading the deadline, so the
+        // budget is at most 250ms and never below what the reserve allows.
         let future = std::time::Instant::now() + Duration::from_millis(400);
         let budget = REQUEST_DEADLINE.sync_scope(future, || post_assembly_budget(desired));
-        assert_eq!(budget, Duration::from_millis(250));
+        assert!(budget <= Duration::from_millis(250), "budget {budget:?} exceeds 250ms");
+        assert!(budget >= Duration::from_millis(200), "budget {budget:?} unexpectedly small");
         // Deadline already spent: optional decoration is skipped entirely.
         let past = std::time::Instant::now() - Duration::from_millis(10);
         let zero = REQUEST_DEADLINE.sync_scope(past, || post_assembly_budget(desired));
