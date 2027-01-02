@@ -9700,8 +9700,19 @@ fn searxng_url_with_categories(
     let mut url = format!("{}/search?q={}&format=json{}&pageno=1", base, encoded, cat);
     
     if let Some(l) = lang {
-        url.push_str(&format!("&language={}", l));
-        if let Some(ref cc) = map_lang_to_country(l) {
+        let effective_lang = if !l.contains('-') && !l.contains('_') {
+            if let Some(cc) = geo.and_then(|g| g.country_code.as_deref()) {
+                format!("{}-{}", l, cc.to_uppercase())
+            } else {
+                l.to_string()
+            }
+        } else {
+            l.to_string()
+        };
+        url.push_str(&format!("&language={}", effective_lang));
+        if let Some(cc) = geo.and_then(|g| g.country_code.as_deref()) {
+            url.push_str(&format!("&source_country={}", cc.to_lowercase()));
+        } else if let Some(ref cc) = map_lang_to_country(l) {
             url.push_str(&format!("&source_country={}", cc));
         }
     } else if let Some(g) = geo {
@@ -18338,7 +18349,7 @@ async fn handle_search(
     // per-attempt budget for each attempt. This is a structural relationship,
     // not a tuned constant — changing the ladder or the per-attempt budget
     // moves the overall budget with it.
-    const INTENT_ATTEMPT_BUDGET_MS: u64 = 2000;
+    const INTENT_ATTEMPT_BUDGET_MS: u64 = 1200;
     const INTENT_RETRY_DELAYS_MS: [u64; 3] = [0, 200, 400];
     let intent_overall_budget_ms: u64 = INTENT_RETRY_DELAYS_MS
         .iter()
@@ -18384,13 +18395,13 @@ async fn handle_search(
         let embed_client = client.clone();
         let embed_url_str = embed_url.clone();
         let task = tokio::spawn(async move {
-            match tokio::time::timeout(std::time::Duration::from_millis(700), embed_client.get(&embed_url_str).send()).await {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), embed_client.get(&embed_url_str).send()).await {
                 Ok(Ok(resp)) => Some(resp),
-                _ => { tracing::warn!("Embedding request timed out or failed (700ms)"); None }
+                _ => { tracing::warn!("Embedding request timed out or failed (500ms)"); None }
             }
         });
         async move {
-            match tokio::time::timeout(std::time::Duration::from_millis(900), task).await {
+            match tokio::time::timeout(std::time::Duration::from_millis(650), task).await {
                 Ok(v) => v.unwrap_or(None),
                 Err(_) => { tracing::warn!("Embedding task timed out (budget)"); None }
             }
@@ -18479,6 +18490,7 @@ async fn handle_search(
     let constraints = extract_gateway_constraints(&q);
     let lang = constraints.language.as_deref();
 
+    let geo_for_searx = if query_is_contrastive(&q) { None } else { geo_location.as_ref() };
     for (i, base_url) in searx_base_urls.iter().enumerate() {
         let key = searx_base_keys[i].clone();
         // NEGATION ORDERING (round auto/round-2026-09-24T0559Z): when the query
@@ -18502,11 +18514,11 @@ async fn handle_search(
             None => (clean_q.clone(), String::new()),
         };
         // Primary query URL (with geolocation parameters)
-        searx_urls.push(searxng_url_with_geo(base_url, &first_q, geo_location.as_ref(), lang));
+        searx_urls.push(searxng_url_with_geo(base_url, &first_q, geo_for_searx, lang));
         searx_instance_keys.push(key.clone());
         // Secondary (raw when a stripped variant fired first, else nothing)
         if !second_q.is_empty() && second_q != first_q {
-            searx_urls.push(searxng_url_with_geo(base_url, &second_q, geo_location.as_ref(), lang));
+            searx_urls.push(searxng_url_with_geo(base_url, &second_q, geo_for_searx, lang));
             searx_instance_keys.push(key.clone());
         }
         // P1-compound: filetype-relaxed variant (site: kept, filetype: dropped)
@@ -18550,7 +18562,8 @@ async fn handle_search(
             alt_variants.push(format!("{} alternatives", n));
             if alt_variants.len() >= 6 { break; }
         }
-        for (i, base_url) in searx_base_urls.iter().enumerate() {
+        let geo_for_searx = if query_is_contrastive(&q) { None } else { geo_location.as_ref() };
+    for (i, base_url) in searx_base_urls.iter().enumerate() {
             let key = searx_base_keys[i].clone();
             for v in &alt_variants {
                 let clean_v = preprocess_searxng_query(v);
@@ -18587,13 +18600,19 @@ async fn handle_search(
 
     let invidious_url = format!("{}/api/v1/search?q={}", invidious_url(), q_encoded);
 
-    let indexer_q = if let Some(ref stripped) = stripped_override {
+    let mut indexer_q = if let Some(ref stripped) = stripped_override {
         stripped.clone()
     } else {
         q.clone()
     };
+    // Budget phrases ("under 2000", "below ₹1500") are filter constraints, not
+    // product terms: keeping them in the local-index query makes BM25 rank
+    // "...under 2000" category pages above the priced product pages that carry
+    // the actual offers. Strip them for retrieval; the price bound still
+    // filters the merged results.
+    indexer_q = strip_budget_phrase_for_index(&indexer_q);
     let indexer_q_encoded = urlencoding::encode(&indexer_q);
-    let indexer_query_raw = format!("{}/search?q={}&limit=15", indexer_url(), indexer_q_encoded);
+    let indexer_query_raw = format!("{}/search?q={}&limit=25", indexer_url(), indexer_q_encoded);
 
     let client_ref = &client;
     let circuit_ref = &state.circuit;
@@ -18620,7 +18639,7 @@ async fn handle_search(
     let indexer_client = client.clone();
     let indexer_q_raw = indexer_query_raw.clone();
     let indexer_task = tokio::spawn(async move {
-        match tokio::time::timeout(Duration::from_millis(1500), indexer_client.get(&indexer_q_raw).send()).await {
+        match tokio::time::timeout(Duration::from_millis(2600), indexer_client.get(&indexer_q_raw).send()).await {
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 match read_json_bounded::<Vec<IndexerResult>>(resp).await {
@@ -18692,7 +18711,7 @@ async fn handle_search(
             // when that engine fails on a cold circuit, tor2 still returns its
             // healthy bing/wikipedia results inside this budget rather than the
             // gateway discarding the whole tor2 response.
-            let branch_timeout_ms: u64 = if is_tor_url { if url.contains("site%3A") || url.contains("site:") { 6000 } else { 4500 } } else { 2200 };
+            let branch_timeout_ms: u64 = if is_tor_url { if url.contains("site%3A") || url.contains("site:") { 6000 } else { 4500 } } else { 2400 };
             let task = tokio::spawn(async move {
                 let resp = match tokio::time::timeout(
                     std::time::Duration::from_millis(branch_timeout_ms),
@@ -19227,11 +19246,14 @@ async fn handle_search(
             // instant the wait engaged, making the wait self-defeating. 12s still
             // leaves 18s of the 30s TimeoutLayer for the retry and the tail.
             let join_deadline = if has_site && tor2_in_fanout {
-                Duration::from_millis(3800)
+                Duration::from_millis(4500)
             } else if tor2_in_fanout {
-                Duration::from_millis(2400)
+                // Tor2 duckduckgo-onion regularly completes in ~1.5-4.2s. Cutting
+                // at 2.9s discarded a valid Tor response and then paid a second
+                // retry round (~+2s), so the query took 6-7s to return nothing.
+                Duration::from_millis(4300)
             } else {
-                Duration::from_millis(2400)
+                Duration::from_millis(2800)
             };
             // Cap concurrent upstream fan-outs: a burst of parallel /shopping or
             // /search calls must queue here instead of stampeding SearXNG into
@@ -19795,11 +19817,11 @@ async fn handle_search(
     // handler still returns on time with the BM25 results already in `local_results`.
     if let Some(ref vec) = vector {
         let vec_str = serde_json::to_string(vec).unwrap_or_default();
-        let indexer_q = if let Some(ref stripped) = stripped_override {
+        let indexer_q = strip_budget_phrase_for_index(&if let Some(ref stripped) = stripped_override {
             stripped.clone()
         } else {
             q.clone()
-        };
+        });
         let indexer_q_encoded = urlencoding::encode(&indexer_q);
         let indexer_url_vec = format!(
             "{}/search?q={}&vector={}&limit=15",
@@ -19987,17 +20009,56 @@ async fn handle_search(
         .iter()
         .skip(1)
         .any(|e| e.to_lowercase().contains("reddit"));
-    let needs_forum_expansion = has_forum_expansion && !has_forum_results;
+    // Comparison queries must not pay the ~2.5s reddit fan-out retry tail:
+    // community/forum pages are filtered out of comparison results as low-signal
+    // (issue 11), so re-fetching a reddit variation only adds latency.
+    let needs_forum_expansion = has_forum_expansion
+        && !has_forum_results
+        && intent.intent != "comparison";
+    let is_india_geo_retry = geo_location
+        .as_ref()
+        .and_then(|g| g.country_code.as_deref())
+        .map(|c| c.eq_ignore_ascii_case("in"))
+        .unwrap_or(false);
+    let clean_merchant_count = web_results
+        .iter()
+        .filter(|r| {
+            !is_non_merchant_url(&r.url, &r.title)
+                && (!is_india_geo_retry || !is_us_or_foreign_only_url_for_in(&r.url))
+        })
+        .count();
+    let needs_retail_expansion =
+        intent.intent == "transactional" && !query_is_contrastive(&q) && clean_merchant_count < 4;
+    let retail_expansion_q = if is_india_geo_retry {
+        format!("{} india price", q)
+    } else {
+        format!("{} buy online", q)
+    };
+    if needs_retail_expansion
+        && !expanded_queries
+            .iter()
+            .any(|eq| eq.eq_ignore_ascii_case(&retail_expansion_q))
+    {
+        expanded_queries.push(retail_expansion_q.clone());
+    }
 
     // Count-based retry (no relevance needed yet — fires before Invidious/news/image)
-    if (needs_more_results || has_contrastive_negatives || needs_forum_expansion) && expanded_queries.len() > 1 && !searx_base_urls.is_empty() {
+    if (needs_more_results || has_contrastive_negatives || needs_forum_expansion || needs_retail_expansion)
+        && expanded_queries.len() > 1
+        && !searx_base_urls.is_empty()
+    {
         let mut retry_futs = Vec::new();
         let retry_timeout = Duration::from_secs(4); // shorter than initial 5s
-        let max_variations: usize = if only_negative || !intent.structured_constraints.negative.is_empty() { 6 } else { 3 };
+        let max_variations: usize = if only_negative || !intent.structured_constraints.negative.is_empty() { 6 } else { 4 };
         let forum_only = needs_forum_expansion && !needs_more_results && !has_contrastive_negatives;
+        let retail_only = needs_retail_expansion
+            && !needs_more_results
+            && !has_contrastive_negatives
+            && !needs_forum_expansion;
         for (eq_idx, eq) in expanded_queries.iter().enumerate().skip(1) {
             if eq_idx > max_variations { break; }
             if forum_only && !eq.to_lowercase().contains("reddit") { continue; }
+            if retail_only && !eq.eq_ignore_ascii_case(&retail_expansion_q) { continue; }
             let clean_eq = preprocess_searxng_query(eq);
             if clean_eq.to_lowercase() == q.to_lowercase() { continue; } // skip duplicate
             for (inst_idx, base_url) in searx_base_urls.iter().enumerate() {
@@ -20009,9 +20070,17 @@ async fn handle_search(
                 // VPN) rather than by its position in the warmth-sorted list, so
                 // this guard can never end up skipping the VPN path and sending
                 // the fast retry through Tor instead.
-                if !only_negative && intent.structured_constraints.negative.is_empty() && retry_key != "searxng0" && !needs_forum_expansion { continue; }
+                if !only_negative
+                    && intent.structured_constraints.negative.is_empty()
+                    && retry_key != "searxng0"
+                    && !needs_forum_expansion
+                    && !(needs_retail_expansion && circuit_ref.is_open("searxng0"))
+                {
+                    continue;
+                }
                 if circuit_ref.is_open(&retry_key) { continue; }
-                let retry_url = searxng_url_with_geo(base_url, &clean_eq, geo_location.as_ref(), lang);
+                let retry_geo = if needs_forum_expansion || query_is_contrastive(&q) { None } else { geo_location.as_ref() };
+                let retry_url = searxng_url_with_geo(base_url, &clean_eq, retry_geo, lang);
                 let client = client.clone();
                 let key = retry_key.clone();
                 let url_for_log = retry_url[..retry_url.find('?').unwrap_or(retry_url.len())].to_string();
@@ -20052,22 +20121,20 @@ async fn handle_search(
 
         if !retry_futs.is_empty() {
             let elapsed = search_start.elapsed();
-            let limit = Duration::from_millis(3200); // keep total /search latency < 4s
+            let limit = Duration::from_millis(2600); // keep total /search latency < 4s
             // Allow contrastive-negative and forum-gap retries to bypass the elapsed-time
             // skip (they get a bounded budget), but still enforce the deadline for
             // ordinary count-based retries.
             if elapsed >= limit && !has_contrastive_negatives && !needs_forum_expansion {
                 tracing::warn!("Retry skipped: elapsed time ({:?}) already exceeds target deadline ({:?})", elapsed, limit);
             } else {
-                let retry_budget = if elapsed >= limit {
-                    if needs_forum_expansion {
-                        Duration::from_millis(1200)
-                    } else {
-                        // Contrastive-negative bypass: grant a bounded 1s budget
-                        Duration::from_secs(1)
-                    }
+                let retry_budget = if needs_forum_expansion {
+                    Duration::from_millis(1500).max(limit.saturating_sub(elapsed)).min(Duration::from_millis(1800))
+                } else if elapsed >= limit {
+                    // Contrastive-negative bypass: grant a bounded 1s budget
+                    Duration::from_secs(1)
                 } else {
-                    limit - elapsed
+                    (limit - elapsed).min(Duration::from_millis(800))
                 };
                 tracing::info!(
                     "PARALLEL RETRY: {} results < {} expected, firing {} retry variation(s) with budget {:?}",
@@ -20241,7 +20308,7 @@ async fn handle_search(
                     // Phase B: local indexer re-query with expanded terms
                     let mut indexer_fallback_tasks = Vec::new();
                     for eq in expanded_queries.iter().take(3) {
-                        let indexer_q = preprocess_searxng_query(eq);
+                        let indexer_q = strip_budget_phrase_for_index(&preprocess_searxng_query(eq));
                         if indexer_q.to_lowercase() == q.to_lowercase() { continue; }
                         if indexer_q.is_empty() { continue; }
                         let indexer_q_encoded = urlencoding::encode(&indexer_q);
@@ -22589,12 +22656,20 @@ let mut results = match tokio::task::spawn_blocking(move || {
         // block vanished. The request's overall 30s budget still gates it.
         let wall_left_ms = commerce_wall_for_elapsed(request_started.elapsed())
             .as_millis() as u64;
-        let shop_budget_ms = 1500u64.min(wall_left_ms);
+        // Keep total /search latency bounded: the network enrichment pass is an
+        // optional decoration layer, so it only gets time left inside a ~2.8s
+        // response target (capped at 600ms). Snippet-only price extraction below
+        // always runs and needs no network. Previously a fixed 1500ms window
+        // added the full budget to every commercial query because a single slow
+        // merchant fetch held the wave to the deadline.
+        let shop_budget_ms = 600u64.min(wall_left_ms);
+        let target_left_ms = 2800u64.saturating_sub(request_started.elapsed().as_millis() as u64);
+        let enrichment_budget_ms = shop_budget_ms.min(target_left_ms);
         let has_preindexed_commerce = paginated_results
             .iter()
             .take(state.commerce_config.enrich_window)
             .any(|r| r.commerce.is_some());
-        if !is_commercial {
+        if !is_commercial || intent.intent == "comparison" {
             return (
                 None,
                 std::collections::HashMap::<String, (String, Option<String>)>::new(),
@@ -22609,9 +22684,9 @@ let mut results = match tokio::task::spawn_blocking(move || {
         if shop_arr.is_empty() {
             return (None, std::collections::HashMap::new(), std::collections::HashMap::new());
         }
-        if !has_preindexed_commerce && shop_budget_ms >= 400 {
+        if !has_preindexed_commerce && enrichment_budget_ms >= 150 {
             let enrichment_wall = std::time::Duration::from_millis(MAINPATH_ENRICH_CAP_MS)
-                .min(std::time::Duration::from_millis(shop_budget_ms));
+                .min(std::time::Duration::from_millis(enrichment_budget_ms));
             let http_client = client.clone();
             enrich_with_commerce_par(
                 &mut shop_arr,
@@ -22832,6 +22907,60 @@ let mut results = match tokio::task::spawn_blocking(move || {
             ignored.push(note);
         }
     }
+    // Write-through background indexing: persist clean live SearXNG results
+    // (e.g. ajio.com, myntra.com, flipkart.com with extracted prices) into
+    // `indexer` so `/search/fast` warms up automatically without waiting for crawls.
+    {
+        let ingest_docs: Vec<(String, serde_json::Value)> = results
+            .iter()
+            .filter(|r| {
+                !r.is_local
+                    && !url_host(&r.url).is_empty()
+                    && !r.title.trim().is_empty()
+                    && state.cache.get(&format!("ingest_seen:{}", r.url)).is_none()
+                    && (intent.intent != "transactional"
+                        || (!is_non_merchant_url(&r.url, &r.title)
+                            && (!handle_search_india_geo || !is_us_or_foreign_only_url_for_in(&r.url))))
+            })
+            .take(15)
+            .map(|r| {
+                let parsed_price = r.price.as_deref().and_then(|p| p.parse::<f64>().ok());
+                (
+                    r.url.clone(),
+                    serde_json::json!({
+                        "url": r.url,
+                        "title": r.title,
+                        "content": r.content,
+                        "authority": r.authority,
+                        "quality": r.quality,
+                        "price": parsed_price,
+                        "currency": r.currency,
+                    }),
+                )
+            })
+            .collect();
+        if !ingest_docs.is_empty() {
+            let mut docs_payload = Vec::with_capacity(ingest_docs.len());
+            for (u, doc) in ingest_docs {
+                state.cache.put(format!("ingest_seen:{}", u), "1".to_string(), Duration::from_secs(3600));
+                docs_payload.push(doc);
+            }
+            let client = state.http_client.clone();
+            let ingest_url = format!("{}/ingest_batch", indexer_url());
+            tokio::spawn(async move {
+                let _ = client
+                    .post(&ingest_url)
+                    .timeout(Duration::from_secs(3))
+                    .json(&serde_json::json!({
+                        "documents": docs_payload,
+                        "replace_existing": true,
+                    }))
+                    .send()
+                    .await;
+            });
+        }
+    }
+
     let response = UnifiedResponse {
         // The user's query exactly as typed. The corrected form (when one was
         // applied) is reported separately in `spell_corrected_query`.
@@ -24378,7 +24507,9 @@ fn fast_limit(params: &SearchParams) -> usize {
 }
 
 fn fast_cache_key(q: &str, limit: usize) -> String {
-    format!("fast:{}:{}", q.trim().to_lowercase(), limit)
+    // Version prefix: fast pipeline/filter changes must not serve stale cached
+    // JSON left over in Redis from a previous deploy.
+    format!("fast:v3:{}:{}", q.trim().to_lowercase(), limit)
 }
 
 async fn handle_search_fast(
