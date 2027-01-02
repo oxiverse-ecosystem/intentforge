@@ -6007,12 +6007,618 @@ fn apply_snippet_commerce_fallback(results: &mut [serde_json::Value]) {
     }
 }
 
+fn is_foreign_regional_store_for_in(host: &str) -> bool {
+    const REGIONAL_NON_IN_HOSTS: &[&str] = &[
+        "amazon.ae", "amazon.ca", "amazon.co.uk", "amazon.de", "amazon.fr",
+        "amazon.es", "amazon.it", "amazon.co.jp", "amazon.com.au", "amazon.sg",
+        "ebay.ca", "ebay.co.uk", "ebay.de", "ebay.com.au",
+        "myntraglobal.com",
+        "6pm.com", "clubvest.com", "clubvintage.org", "shop500boutique.com",
+        "foeger.com", "burdaclothing.com",
+    ];
+    REGIONAL_NON_IN_HOSTS.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+}
+
+fn is_us_or_foreign_only_url_for_in(url: &str) -> bool {
+    let host = url_host(url);
+    const FOREIGN_TLDS: &[&str] = &[
+        ".pk", ".kw", ".qa", ".sa", ".ae", ".sg", ".uk", ".au", ".ca", ".de", ".fr", ".jp",
+    ];
+    if is_foreign_regional_store_for_in(&host)
+        || FOREIGN_TLDS.iter().any(|tld| host.ends_with(tld))
+    {
+        return true;
+    }
+    // Global .com brand stores often expose country storefronts via a path
+    // prefix (e.g. nike.com/sg/..., nike.com/kw/...). Treat those as foreign
+    // storefronts for India geo as well.
+    const FOREIGN_PATH_PREFIXES: &[&str] = &[
+        "/sg/", "/kw/", "/qa/", "/sa/", "/ae/", "/uk/", "/au/", "/ca/",
+        "/de/", "/fr/", "/jp/", "/pk/", "/my/", "/id/", "/ph/", "/nz/",
+    ];
+    let url_l = url.to_lowercase();
+    if let Some(after_host) = url_l.split("://").nth(1).and_then(|s| s.find('/').map(|i| &s[i..])) {
+        if FOREIGN_PATH_PREFIXES.iter().any(|p| after_host.starts_with(p) || after_host.contains(p)) {
+            // Only apply to global brand/store hosts with generic .com TLDs.
+            if host.ends_with(".com") && !host.ends_with(".in") {
+                return true;
+            }
+        }
+    }
+    const US_ONLY_HOSTS: &[&str] = &[
+        "amazon.com", "bestbuy.com", "target.com", "verizon.com", "walmart.com",
+        "champssports.com", "footlocker.com", "nordstrom.com", "jdsports.com",
+        "us.sennheiser.com", "us.sennheiser-hearing.com", "ebay.com", "alibaba.com",
+    ];
+    if US_ONLY_HOSTS.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d))) {
+        return true;
+    }
+    let ul = url.to_lowercase();
+    ul.contains("/us/en/") || ul.contains("/en-us/") || ul.contains("/en-ca/")
+        || ul.contains("/sg/") || ul.contains("/us/")
+}
+
+/// Shared post-filtering for `/search` and `/search/fast` results:
+/// - Drops non-English duplicate pages (`.zh`, `/zh/`, etc.)
+/// - On `transactional` non-contrastive queries: drops US/foreign-only storefronts on `IN`,
+///   non-merchant review/blog hosts, `under-N` pages above `price_lt`, and off-brand noise.
+/// - On `comparison` contrastive queries: drops acoustic/marine false positives on `boat`+`noise`
+///   and single-side non-comparison pages.
+#[derive(Deserialize, Clone, Default)]
+struct OfficialDomainHint {
+    #[serde(default)]
+    term: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize, Default)]
+struct OfficialDomainsFile {
+    #[serde(default)]
+    hints: Vec<OfficialDomainHint>,
+}
+
+fn official_domain_hints() -> &'static Vec<OfficialDomainHint> {
+    static CACHE: std::sync::OnceLock<Vec<OfficialDomainHint>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        for base in ["data/commerce", "/app/data/commerce", "./data/commerce"] {
+            let path = format!("{}/official_domains.json", base);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<OfficialDomainsFile>(&text) {
+                    return parsed.hints;
+                }
+            }
+        }
+        Vec::new()
+    })
+}
+
+fn comparison_side_terms(q: &str) -> Vec<Vec<String>> {
+    let q_lower = q.to_lowercase();
+    let parts: Vec<&str> = if q_lower.contains(" vs ") {
+        q_lower.split(" vs ").collect()
+    } else if q_lower.contains(" versus ") {
+        q_lower.split(" versus ").collect()
+    } else if q_lower.contains(" or ") {
+        q_lower.split(" or ").collect()
+    } else {
+        Vec::new()
+    };
+    if parts.len() != 2 {
+        return Vec::new();
+    }
+    let stop = [
+        "the", "and", "for", "with", "best", "under", "cheap", "buy", "price",
+        "india", "online", "shoes", "earbuds", "phone", "phones", "mobile",
+    ];
+    parts
+        .iter()
+        .map(|side| {
+            side.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 2 && !stop.contains(w))
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Ensure comparison results include the primary official page for each side.
+/// Uses local-index results first (cheap, no external call), then falls back to
+/// the curated official-domain hints when the index lacks a brand domain.
+fn title_passes_model_constraints(q: &str, title: &str) -> bool {
+    let cs = query_model_constraints(q);
+    if cs.is_empty() {
+        return true;
+    }
+    let tt = model_tokenize(title);
+    cs.iter().all(|c| title_model_satisfies(&tt, c) != Some(false))
+}
+
+/// Official brand/category pages often omit the model number for their whole
+/// site (e.g. "OnePlus India — Official Site"). Accept those for curated
+/// official hints as long as the title doesn't name a DIFFERENT model token.
+fn title_passes_model_constraints_brand_only_ok(q: &str, title: &str) -> bool {
+    let cs = query_model_constraints(q);
+    if cs.is_empty() {
+        return true;
+    }
+    let tt = model_tokenize(title);
+    cs.iter().all(|c| {
+        if title_model_satisfies(&tt, c) != Some(false) {
+            return true;
+        }
+        let has_brand = !c.brand.is_empty() && tt.iter().any(|t| t == &c.brand);
+        let has_any_model_token = tt
+            .iter()
+            .any(|t| is_model_token(t) && t.chars().any(|ch| ch.is_ascii_digit()));
+        has_brand && !has_any_model_token
+    })
+}
+
+async fn augment_comparison_official_results(
+    http_client: &reqwest::Client,
+    q: &str,
+    is_india_geo: bool,
+    results: &mut Vec<MergedResult>,
+) {
+    let side_groups = comparison_side_terms(q);
+    if side_groups.len() != 2 {
+        return;
+    }
+    let fetch_limit = 40usize;
+    for group in &side_groups {
+        if group.is_empty() {
+            continue;
+        }
+        let query_term = group.join(" ");
+        let mut candidates: Vec<IndexerResult> = Vec::new();
+        let url = format!("{}/search?q={}&limit={}", indexer_url(), query_term, fetch_limit);
+        if let Ok(resp) = http_client.get(&url).send().await {
+            if let Some(rows) = read_json_bounded::<Vec<IndexerResult>>(resp).await {
+                candidates = rows;
+            }
+        }
+        candidates.sort_by(|a, b| {
+            let ah = group.iter().any(|t| url_host(&a.url).contains(t.as_str()));
+            let bh = group.iter().any(|t| url_host(&b.url).contains(t.as_str()));
+            bh.cmp(&ah)
+                .then_with(|| b.quality.partial_cmp(&a.quality).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut added = 0usize;
+        for c in candidates {
+            if added >= 1 || c.quality < 0.45 {
+                continue;
+            }
+            let host = url_host(&c.url);
+            if is_comparison_junk_host(&host) || is_non_merchant_url(&c.url, &c.title) {
+                continue;
+            }
+            if is_india_geo && is_us_or_foreign_only_url_for_in(&c.url) {
+                continue;
+            }
+            if !title_passes_model_constraints(q, &c.title) {
+                continue;
+            }
+            if results.iter().any(|r| r.url == c.url) {
+                added += 1;
+                continue;
+            }
+            // Prefer a page that actually mentions a side term and comes from
+            // a host matching the side (official brand / storefront).
+            let blob = format!("{} {}", c.url, c.title).to_lowercase();
+            if !group.iter().any(|t| host.contains(t.as_str()) || blob.contains(t.as_str())) {
+                continue;
+            }
+            results.insert(0, MergedResult {
+                url: c.url,
+                title: c.title,
+                content: c.content,
+                score: c.score,
+                authority: c.authority,
+                sources: vec!["local".to_string()],
+                is_local: true,
+                published_date: None,
+                price: c.price.map(|p| p.to_string()),
+                currency: c.currency,
+                quality: c.quality,
+                post_cal_cap: None,
+                engine_trust_mult: 1.0,
+                commerce: None,
+                commerce_provenance: None,
+            });
+            added += 1;
+        }
+        // Curated official-domain hint: always prefer the brand's own domain
+        // for a comparison side, even when a local blog/merchant page passed.
+        // This is what puts nike.com / adidas.co.in / samsung.com/in next to
+        // third-party comparisons instead of only SEO blogs.
+        let mut chosen_hint: Option<&OfficialDomainHint> = None;
+        for hint in official_domain_hints() {
+            let hint_terms: Vec<&str> = hint.term.split_whitespace().collect();
+            if hint_terms.is_empty()
+                || !hint_terms.iter().all(|ht| group.iter().any(|t| t == ht))
+            {
+                continue;
+            }
+            if hint.url.is_empty() {
+                continue;
+            }
+            if is_india_geo && is_us_or_foreign_only_url_for_in(&hint.url) {
+                continue;
+            }
+            if !title_passes_model_constraints_brand_only_ok(q, &hint.title) {
+                continue;
+            }
+            // Prefer a model-specific official page (e.g. Galaxy S24) over the
+            // brand's generic India landing page.
+            if title_passes_model_constraints(q, &hint.title) {
+                chosen_hint = Some(hint);
+                break;
+            }
+            if chosen_hint.is_none() {
+                chosen_hint = Some(hint);
+            }
+        }
+        if let Some(hint) = chosen_hint {
+            if !results.iter().any(|r| r.url == hint.url) {
+                results.insert(0, MergedResult {
+                    url: hint.url.clone(),
+                    title: hint.title.clone(),
+                    content: String::new(),
+                    score: 0.92,
+                    authority: 0.85,
+                    sources: vec!["local".to_string()],
+                    is_local: true,
+                    published_date: None,
+                    price: None,
+                    currency: None,
+                    quality: 0.75,
+                    post_cal_cap: None,
+                    engine_trust_mult: 1.0,
+                    commerce: None,
+                    commerce_provenance: None,
+                });
+                added += 1;
+            }
+        }
+        let _ = added;
+    }
+}
+
+/// Low-signal forum, social and SEO-farm hosts that consistently crowd out
+/// primary comparison sources (official brand pages, merchant comparisons).
+/// Reddit and XDA are deliberately NOT here: real user discussions are useful
+/// for comparisons and are capped separately (max 3, max 2 per host), while
+/// duplicate/aggregator/SEO-farm hosts are filtered outright.
+fn is_comparison_junk_host(host: &str) -> bool {
+    const JUNK: &[&str] = &[
+        "analyticsinsight.net",
+        "teamgeeky.com",
+        "proudlymadeinindia.com",
+        "scorestump.com",
+        "thebusinessrule.com",
+        "adify.store",
+        "richdeals.in",
+        "couponorg.com",
+        "couponmoto.com",
+        "onlinetechsamadhan.com",
+        "nyboatshow.com",
+        "noiseawareness.org",
+        "boatshow.com",
+        "acoustics.org",
+        "versuscraft.com",
+        "versusguy.com",
+        "wearenthusiast.com",
+        "thecomfortstep.com",
+        "shopback.com",
+        "alibaba.com",
+    ];
+    JUNK.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+}
+
+fn is_social_comparison_host(host: &str) -> bool {
+    host == "reddit.com"
+        || host.ends_with(".reddit.com")
+        || host == "redditmedia.com"
+        || host.ends_with(".redditmedia.com")
+        || host == "redd.it"
+        || host.ends_with(".redd.it")
+        || host == "xda-developers.com"
+        || host.ends_with(".xda-developers.com")
+        || host == "xdaforums.com"
+        || host.ends_with(".xdaforums.com")
+}
+
+fn post_filter_search_results(
+    results: &mut Vec<MergedResult>,
+    q: &str,
+    intent: &str,
+    price_lt: Option<f64>,
+    is_india_geo: bool,
+    filter_off_brand: bool,
+) {
+    // 1. Drop non-English localized duplicates when enough results remain
+    if results.len() > 2 {
+        let en_only: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let ul = r.url.to_lowercase();
+                !ul.ends_with(".zh")
+                    && !ul.ends_with(".ja")
+                    && !ul.ends_with(".ko")
+                    && !ul.contains("/zh/")
+                    && !ul.contains("/ja/")
+                    && !ul.contains("/ko/")
+            })
+            .cloned()
+            .collect();
+        if en_only.len() >= 2 {
+            *results = en_only;
+        }
+    }
+
+    let q_lower = q.to_lowercase();
+    if intent == "transactional" && !query_is_contrastive(q) {
+        let min_in_keep = if filter_off_brand { 1 } else { 2 };
+        if is_india_geo && results.len() > min_in_keep {
+            let in_friendly: Vec<MergedResult> = results
+                .iter()
+                .filter(|r| !is_us_or_foreign_only_url_for_in(&r.url))
+                .cloned()
+                .collect();
+            if in_friendly.len() >= min_in_keep {
+                *results = in_friendly;
+            }
+        }
+        let min_merch_keep = if filter_off_brand { 1 } else { 3 };
+        if results.len() > min_merch_keep {
+            let merchant_only: Vec<MergedResult> = results
+                .iter()
+                .filter(|r| !is_non_merchant_url(&r.url, &r.title))
+                .cloned()
+                .collect();
+            if merchant_only.len() >= min_merch_keep {
+                *results = merchant_only;
+            }
+        }
+        let effective_cap = price_lt.or_else(|| {
+            static RE_Q_UNDER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let re = RE_Q_UNDER.get_or_init(|| {
+                regex::Regex::new(r"(?i)\b(?:under|below)\s*(?:rs\.?|inr|₹|\$)?\s*(\d{3,6})\b").unwrap()
+            });
+            re.captures(&q_lower)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<f64>().ok())
+        });
+        if let Some(cap) = effective_cap {
+            static RE_UNDER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let re_under = RE_UNDER.get_or_init(|| {
+                regex::Regex::new(r"(?i)\bunder[- _](\d{3,6})\b").unwrap()
+            });
+            let filtered: Vec<MergedResult> = results
+                .iter()
+                .filter(|r| {
+                    let over_parsed_price = r
+                        .price
+                        .as_deref()
+                        .and_then(|p| p.parse::<f64>().ok())
+                        .map(|v| v > cap * 1.05)
+                        .unwrap_or(false);
+                    if over_parsed_price {
+                        return false;
+                    }
+                    let text = format!("{} {}", r.url, r.title);
+                    !re_under.captures_iter(&text).any(|c| {
+                        c.get(1)
+                            .and_then(|m| m.as_str().parse::<f64>().ok())
+                            .map(|v| v > cap * 1.05)
+                            .unwrap_or(false)
+                    })
+                })
+                .cloned()
+                .collect();
+            if filtered.len() >= 2 {
+                *results = filtered;
+            }
+        }
+        if filter_off_brand && results.len() > 2 {
+            const BRAND_ANCHORS: &[&str] = &[
+                "boat", "ajio", "myntra", "nike", "adidas", "iphone", "oneplus", "samsung", "noise", "apple",
+            ];
+            for brand in BRAND_ANCHORS {
+                if q_has_word(&q_lower, brand) {
+                    let matching: Vec<MergedResult> = results
+                        .iter()
+                        .filter(|r| {
+                            let blob = format!("{} {} {}", r.url, r.title, r.content).to_lowercase();
+                            blob.contains(brand)
+                        })
+                        .cloned()
+                        .collect();
+                    if matching.len() >= 2 {
+                        *results = matching;
+                    }
+                    break;
+                }
+            }
+        }
+    } else if intent == "comparison" && (query_is_contrastive(q) || q_has_word(&q_lower, "or")) {
+        // Drop forum/social/SEO-farm hosts that dominate comparison SERPs.
+        // Official brand and merchant pages are kept below by the side match.
+        let no_junk: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| !is_comparison_junk_host(&url_host(&r.url)))
+            .cloned()
+            .collect();
+        if !no_junk.is_empty() {
+            *results = no_junk;
+        }
+        if is_india_geo && results.len() > 2 {
+            let in_friendly: Vec<MergedResult> = results
+                .iter()
+                .filter(|r| !is_us_or_foreign_only_url_for_in(&r.url))
+                .cloned()
+                .collect();
+            if in_friendly.len() >= 2 {
+                *results = in_friendly;
+            }
+        }
+        if q_has_word(&q_lower, "boat") && q_has_word(&q_lower, "noise") && results.len() > 2 {
+            let non_acoustic: Vec<MergedResult> = results
+                .iter()
+                .filter(|r| {
+                    let host = url_host(&r.url);
+                    let blob = format!("{} {}", r.url, r.title).to_lowercase();
+                    !matches!(
+                        host.as_str(),
+                        "sounddino.com"
+                            | "frontiersin.org"
+                            | "sciencedirect.com"
+                            | "pubs.aip.org"
+                            | "vifpropellers.com"
+                            | "mynoise.net"
+                    ) && !blob.contains("marine")
+                        && !blob.contains("underwater")
+                        && !blob.contains("ferryboat")
+                        && !blob.contains("engine noise")
+                        && !blob.contains("horn blast")
+                        && !blob.contains("noise-cancellation")
+                        && !blob.contains("noise cancellation")
+                        && !blob.contains("orca")
+                        && !blob.contains("ship traffic")
+                        && !blob.contains("wildlife")
+                        && !blob.contains("boatshow")
+                        && !blob.contains("noiseawareness")
+                        && !blob.contains("noise levels")
+                        && !host.contains("noiseawareness")
+                })
+                .cloned()
+                .collect();
+            if non_acoustic.len() >= 2 {
+                *results = non_acoustic;
+            }
+        }
+        let sides: Vec<&str> = if q_lower.contains(" vs ") {
+            q_lower.split(" vs ").collect()
+        } else if q_lower.contains(" versus ") {
+            q_lower.split(" versus ").collect()
+        } else if q_lower.contains(" or ") {
+            q_lower.split(" or ").collect()
+        } else {
+            vec![]
+        };
+        if sides.len() == 2 && results.len() > 3 {
+            let side_toks = |s: &str| -> Vec<String> {
+                s.split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() >= 2 && !matches!(*w, "or" | "vs" | "and" | "the" | "for" | "with"))
+                    .map(|w| w.to_string())
+                    .collect()
+            };
+            let left = side_toks(sides[0]);
+            let right = side_toks(sides[1]);
+            if !left.is_empty() && !right.is_empty() {
+                let allowed_model_nums: std::collections::HashSet<String> =
+                    query_model_constraints(q).into_iter().map(|c| c.number).collect();
+                let both_or_cmp: Vec<MergedResult> = results
+                    .iter()
+                    .filter(|r| {
+                        let host_early = url_host(&r.url);
+                        // A forum/social thread must not sneak in sibling or
+                        // successor models that were not asked for (e.g. a
+                        // "S25 vs S24 vs Pixel 9 vs iPhone 15" Samsung thread
+                        // for an iPhone 15 vs Pixel 9 query).
+                        if !allowed_model_nums.is_empty()
+                            && is_social_comparison_host(&host_early)
+                        {
+                            let tls = model_tokenize(&r.title);
+                            let has_unrequested_model = tls.iter().any(|t| {
+                                is_model_token(t)
+                                    && t.chars().any(|c| c.is_ascii_digit())
+                                    && !allowed_model_nums.contains(&model_digits(t))
+                            });
+                            if has_unrequested_model {
+                                return false;
+                            }
+                        }
+                        let blob = format!("{} {} {}", r.url, r.title, r.content).to_lowercase();
+                        let has_cmp = blob.contains(" vs ")
+                            || blob.contains(" versus ")
+                            || blob.contains("/vs/")
+                            || blob.contains("/compare")
+                            || blob.contains("compare ")
+                            || blob.contains("which is better");
+                        let has_l = left.iter().any(|t| blob.contains(t.as_str()));
+                        let has_r = right.iter().any(|t| blob.contains(t.as_str()));
+                        // Keep primary official/merchant pages for either side
+                        // even when they only mention one side (e.g. nike.com
+                        // or gonoise.com product/category pages).
+                        let host = url_host(&r.url);
+                        let side_host = left
+                            .iter()
+                            .chain(right.iter())
+                            .any(|t| host.contains(t.as_str()))
+                            || official_domain_hints().iter().any(|h| {
+                                (left.iter().any(|t| t == &h.term)
+                                    || right.iter().any(|t| t == &h.term))
+                                    && {
+                                        let hh = url_host(&h.url);
+                                        host == hh
+                                            || host.ends_with(&format!(".{}", hh))
+                                            || hh.ends_with(&format!(".{}", host))
+                                    }
+                            });
+                        let official_single = side_host
+                            && !is_non_merchant_url(&r.url, &r.title);
+                        (has_l && has_r) || (has_cmp && (has_l || has_r)) || official_single
+                    })
+                    .cloned()
+                    .collect();
+                if both_or_cmp.len() >= 3 {
+                    *results = both_or_cmp;
+                } else if both_or_cmp.len() < results.len() {
+                    // Even when fewer than 3 matched, never resurrect junk:
+                    // keep matched official/primary pages.
+                    *results = both_or_cmp;
+                }
+                // Cap social/forum pages so genuine Reddit/XDA discussions
+                // appear without drowning out editorial/official comparisons.
+                let mut social_total = 0usize;
+                let mut social_by_host: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                let capped: Vec<MergedResult> = results
+                    .iter()
+                    .filter(|r| {
+                        let host = url_host(&r.url);
+                        if !is_social_comparison_host(&host) {
+                            return true;
+                        }
+                        let n = social_by_host.entry(host).or_insert(0);
+                        if social_total < 3 && *n < 2 {
+                            social_total += 1;
+                            *n += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                if capped.len() >= 3 {
+                    *results = capped;
+                }
+            }
         }
     }
 }
 
 /// Geo-currency filter for `MergedResult` when `geo == "IN"`: drop `.pk` hosts,
+/// foreign regional storefronts, priced non-INR offers, and local-index rows
+/// explicitly tagged with a non-INR currency.
 fn keep_in_merged_offer(r: &MergedResult) -> bool {
+    let host = url_host(&r.url);
+    if host.ends_with(".pk") || is_foreign_regional_store_for_in(&host) {
         return false;
     }
     let comm_price = r.commerce.as_ref().and_then(|c| c.data.as_ref()).and_then(|d| d.price);
@@ -6035,7 +6641,8 @@ fn keep_in_merged_offer(r: &MergedResult) -> bool {
 /// non-INR offers while keeping INR-priced and unpriced merchant/web results.
 fn keep_in_geo_offer(r: &serde_json::Value) -> bool {
     let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    if url_host(url).ends_with(".pk") {
+    let host = url_host(url);
+    if host.ends_with(".pk") || is_foreign_regional_store_for_in(&host) {
         return false;
     }
     let has_price = r.pointer("/commerce/data/price").is_some()
@@ -6270,7 +6877,7 @@ fn select_shopping_strip_for_geo(
     if !is_india {
         return select_shopping_strip(enriched, limit);
     }
-    let filtered: Vec<serde_json::Value> = enriched
+    let eligible: Vec<serde_json::Value> = enriched
         .iter()
         .filter(|r| {
             let Some(commerce) = r.get("commerce") else {
@@ -6297,13 +6904,54 @@ fn select_shopping_strip_for_geo(
             }
             true
         })
-        .take(limit)
         .cloned()
         .collect();
-    if filtered.is_empty() {
+    if eligible.is_empty() {
+        return None;
+    }
+    // Merchant diversity: avoid a strip dominated by a single retailer when
+    // other merchants also have priced offers (e.g. 3/3 gonoise -> mix in
+    // boAt/Flipkart). Cap 2 per host, falling back to the original order if
+    // that would leave too few offers.
+    let mut by_host: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut diversified: Vec<serde_json::Value> = Vec::new();
+    for r in &eligible {
+        let host = r.get("url").and_then(|v| v.as_str()).map(url_host).unwrap_or_default();
+        let c = by_host.entry(host).or_insert(0);
+        if *c < 2 {
+            *c += 1;
+            diversified.push(r.clone());
+            if diversified.len() >= limit {
+                break;
+            }
+        }
+    }
+    let mut chosen = if diversified.len() >= limit.min(2)
+        && diversified.len() * 5 >= eligible.len().min(limit) * 4
+    {
+        diversified
+    } else {
+        eligible.into_iter().take(limit).collect()
+    };
+    // Present priced offers in ascending price order (offers without a price
+    // keep their relative order at the end).
+    let price_of = |r: &serde_json::Value| -> Option<f64> {
+        r.pointer("/commerce/data/price")
+            .and_then(|v| v.as_f64())
+            .or_else(|| r.get("price").and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok())))
+    };
+    chosen.sort_by(|a, b| {
+        match (price_of(a), price_of(b)) {
+            (Some(pa), Some(pb)) => pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+    if chosen.is_empty() {
         None
     } else {
-        Some(filtered)
+        Some(chosen)
     }
 }
 
@@ -18104,8 +18752,10 @@ async fn handle_search(
         }).collect()
     };
 
+    let is_shopping_internal = headers.contains_key("x-if-shopping-internal");
+
     let invidious_fut = async {
-        if invidious_open {
+        if invidious_open || is_shopping_internal {
             return Ok::<Vec<InvidiousResult>, anyhow::Error>(vec![]);
         }
         // NOTE (flaky-connection fix): invidious is reached through gluetun;
@@ -18140,7 +18790,7 @@ async fn handle_search(
         || q_lower.contains("picture");
 
     let news_fut = async {
-        if !is_news_intent || all_searx_open {
+        if !is_news_intent || all_searx_open || is_shopping_internal {
             return Ok(SearxNewsResponse { results: vec![] });
         }
         let news_url = searxng_url_with_categories(
@@ -18172,7 +18822,7 @@ async fn handle_search(
     };
 
     let image_fut = async {
-        if !is_image_intent || all_searx_open {
+        if !is_image_intent || all_searx_open || is_shopping_internal {
             return Ok(SearxImageResponse { results: vec![] });
         }
         let image_url = searxng_url_with_categories(
@@ -18772,7 +19422,7 @@ async fn handle_search(
                         .unwrap_or(false)
             });
             let matches_product = intent.commercial_score >= 0.50;
-            if matches_merchant || matches_product {
+            if matches_merchant || matches_product || (is_shopping_internal && !is_question && !has_info_marker) {
                 tracing::info!(
                     "INTENT OVERRIDE (COMMERCE): '{}' was '{}' (conf={:.3}) -> transactional",
                     q, intent.intent, intent.confidence
@@ -18781,6 +19431,20 @@ async fn handle_search(
                 intent.confidence = intent.confidence.max(0.70);
                 intent.distribution.insert("transactional".to_string(), 0.70);
             }
+        }
+    } else if is_shopping_internal && intent.intent == "navigational" {
+        let ql = q.to_lowercase();
+        let is_info_nav = ["docs", "documentation", "wiki", "wikipedia", "login", "support", "careers", "investors", "about"]
+            .iter()
+            .any(|m| q_has_word(&ql, m));
+        if !is_info_nav {
+            tracing::info!(
+                "INTENT OVERRIDE (SHOPPING NAV): '{}' was 'navigational' (conf={:.3}) -> transactional",
+                q, intent.confidence
+            );
+            intent.intent = "transactional".to_string();
+            intent.confidence = intent.confidence.max(0.70);
+            intent.distribution.insert("transactional".to_string(), 0.70);
         }
     }
 
@@ -19010,6 +19674,12 @@ async fn handle_search(
             vec![]
         }
     };
+    // For shopping/commercial retrieval, surface indexed products that carry
+    // an explicit price ahead of unpriced category/search pages. Stable sort
+    // preserves BM25 order inside each bucket.
+    if is_shopping_internal || intent.intent == "transactional" || intent.commercial_score >= 0.5 {
+        local_results.sort_by_key(|r| if r.price.is_some() { 0u8 } else { 1u8 });
+    }
 
     // 4b. Re-query indexer with BERT embedding for semantic vector search
     // The initial indexer call (parallel fan-out) ran without the embedding
@@ -21361,8 +22031,129 @@ let mut results = match tokio::task::spawn_blocking(move || {
         flat_constraints.push(format!("+before:{}", bd));
     }
 
+    // On any geo + transactional query, boost local-country stores (matching ccTLD
+    // or, for India, major Indian .com retailers) so regional stores rank ahead
+    // of foreign storefronts.
+    let geo_cc_upper = geo_location
+        .as_ref()
+        .and_then(|g| g.country_code.as_deref())
+        .map(|c| c.to_ascii_uppercase());
+    if let Some(ref cc) = geo_cc_upper {
+        if intent.intent == "transactional" && !results.is_empty() {
+            let cc_lower = cc.to_ascii_lowercase();
+            let tld_dot = format!(".{}", cc_lower);
+            let tld_co = format!(".co.{}", cc_lower);
+            let tld_com = format!(".com.{}", cc_lower);
+            const IN_COM_STORES: &[&str] = &[
+                "flipkart.com", "croma.com", "myntra.com", "ajio.com",
+                "vijaysales.com", "nykaa.com", "tatacliq.com", "jiomart.com",
+                "meesho.com", "boat-lifestyle.com", "gonoise.com", "puma.com",
+            ];
+            let mut boosted = false;
+            for r in results.iter_mut() {
+                if is_non_merchant_url(&r.url, &r.title) {
+                    continue;
+                }
+                let h = url_host(&r.url);
+                let matches_cctld = h.ends_with(&tld_dot)
+                    || h.ends_with(&tld_co)
+                    || h.ends_with(&tld_com)
+                    || (cc == "GB" && (h.ends_with(".uk") || h.ends_with(".co.uk")));
+                let matches_in_com = cc == "IN"
+                    && (IN_COM_STORES.iter().any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+                        || r.url.to_lowercase().contains("apple.com/in"));
+                let matches_us_com = cc == "US" && h.ends_with(".com");
+                if matches_cctld || matches_in_com || matches_us_com {
+                    r.score *= 1.25;
+                    boosted = true;
+                }
+            }
+            if boosted {
+                sort_results_by(&mut results, |a, b| {
+                    b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.url.cmp(&b.url))
+                });
+            }
+        }
+    }
+
     // Renormalize distribution before returning
     renormalize_distribution(&mut intent.distribution);
+
+    // Drop broken relative/empty-host URLs (e.g. "http:///go/v1/..." from SearXNG)
+    results.retain(|r| !url_host(&r.url).is_empty());
+
+    // Hard-drop wrong-model pages (fail-open if < 2 results remain) so
+    // comparison/product queries don't surface e.g. Pixel 9 Pro / S24 Ultra
+    // when the user asked for Pixel 9 / S24.
+    let final_model_cs = query_model_constraints(&q_trimmed);
+    if !final_model_cs.is_empty() && results.len() > 3 {
+        let filtered: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let tt = model_tokenize(&r.title);
+                final_model_cs.iter().all(|c| title_model_satisfies(&tt, c) != Some(false))
+            })
+            .cloned()
+            .collect();
+        if filtered.len() >= 2 {
+            results = filtered;
+        }
+    }
+
+    // On non-contrastive transactional queries (e.g. "iphone 15"), suppress
+    // comparison/vs pages when enough store/product results exist (>= 4).
+    if intent.intent == "transactional" && !query_is_contrastive(&q_trimmed) && results.len() > 4 {
+        let filtered: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let tl = r.title.to_lowercase();
+                let ul = r.url.to_lowercase();
+                !tl.contains(" vs ")
+                    && !tl.contains(" versus ")
+                    && !ul.contains("/vs/")
+                    && !ul.contains("/compare")
+                    && !ul.contains("specpair.com")
+                    && !ul.contains("nomophone.com")
+            })
+            .cloned()
+            .collect();
+        if filtered.len() >= 4 {
+            results = filtered;
+        }
+    }
+    let handle_search_india_geo = geo_location
+        .as_ref()
+        .and_then(|g| g.country_code.as_deref())
+        .map(|c| c.eq_ignore_ascii_case("in"))
+        .unwrap_or(false);
+    if intent.intent == "comparison" || query_is_contrastive(&q_trimmed) {
+        augment_comparison_official_results(&state.http_client, &q_trimmed, handle_search_india_geo, &mut results).await;
+    }
+    post_filter_search_results(
+        &mut results,
+        &q_trimmed,
+        &intent.intent,
+        intent.structured_constraints.price_lt.map(|v| v as f64),
+        handle_search_india_geo,
+        false,
+    );
+    // Re-apply model exactness AFTER augmentation/post-filter: official-domain
+    // hints inserted above (or stray variant pages leaked by the comparison
+    // filter) must obey the same brand+model constraint as organic results.
+    if !final_model_cs.is_empty() {
+        let filtered: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| {
+                let tt = model_tokenize(&r.title);
+                final_model_cs.iter().all(|c| title_model_satisfies(&tt, c) != Some(false))
+                    || title_passes_model_constraints_brand_only_ok(&q_trimmed, &r.title)
+            })
+            .cloned()
+            .collect();
+        if filtered.len() >= 2 {
+            results = filtered;
+        }
+    }
 
     // Mutable error/message so we can signal upstream-unavailable below.
     let mut error: Option<String> = None;
@@ -21761,14 +22552,71 @@ let mut results = match tokio::task::spawn_blocking(move || {
             }
         }
         let geo_cc = geo_location.as_ref().and_then(|g| g.country_code.as_deref());
-        let strip = select_shopping_strip_for_geo(&shop_arr, state.commerce_config.mainpath_top_n, geo_cc);
+        let mut shop_arr_for_strip = shop_arr.clone();
+        // If the enriched top results only expose one merchant (or too few offers),
+        // supplement the strip with priced INR products already in the local
+        // index. This keeps the strip honest (real indexed prices) while giving
+        // merchant diversity (e.g. gonoise x3 -> gonoise + boAt + Flipkart).
+        let initial_strip = select_shopping_strip_for_geo(&shop_arr, state.commerce_config.mainpath_top_n, geo_cc);
+        let initial_hosts: std::collections::HashSet<String> = initial_strip
+            .as_ref()
+            .map(|s| {
+                s.iter()
+                    .filter_map(|r| r.get("url").and_then(|v| v.as_str()).map(url_host))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let needs_supplement = initial_strip.as_ref().map(|s| s.len() < state.commerce_config.mainpath_top_n).unwrap_or(true)
+            || initial_hosts.len() < 2;
+        if needs_supplement && !q_trimmed.is_empty() {
+            let idx_url = format!("{}/search?q={}&limit=60", indexer_url(), urlencoding::encode(&q_trimmed));
+            if let Some(rows) = fetch_json_budgeted::<Vec<IndexerResult>>(client.clone(), idx_url, 450).await {
+                let is_in = geo_cc.map(|c| c.eq_ignore_ascii_case("in")).unwrap_or(false);
+                let bound = intent
+                    .structured_constraints
+                    .price_lt
+                    .map(|v| v as f64)
+                    .or_else(|| intent.structured_constraints.price_max.map(|v| v as f64));
+                for row in rows {
+                    let Some(price) = row.price else { continue };
+                    if row.quality < 0.45 { continue; }
+                    if let Some(b) = bound {
+                        if price > b { continue; }
+                    }
+                    let curr = row.currency.as_deref().unwrap_or("").to_uppercase();
+                    if is_in && curr != "INR" { continue; }
+                    if curr.is_empty() { continue; }
+                    let host = url_host(&row.url);
+                    if is_non_merchant_url(&row.url, &row.title)
+                        || is_comparison_junk_host(&host)
+                        || (is_in && is_us_or_foreign_only_url_for_in(&row.url))
+                    {
+                        continue;
+                    }
+                    let snip = format!("{}\n{}", row.title, row.content);
+                    if is_listing_or_filter_url(&row.url, &snip) { continue; }
+                    if shop_arr_for_strip.iter().any(|x| x.get("url").and_then(|v| v.as_str()) == Some(row.url.as_str())) {
+                        continue;
+                    }
+                    shop_arr_for_strip.push(serde_json::json!({
+                        "url": row.url,
+                        "title": row.title,
+                        "content": row.content,
+                        "price": price,
+                        "currency": curr,
+                        "commerce": { "url": row.url, "data": { "price": price, "currency": curr } },
+                    }));
+                }
+            }
+        }
+        let strip = select_shopping_strip_for_geo(&shop_arr_for_strip, state.commerce_config.mainpath_top_n, geo_cc);
         let block = match strip {
             None => None,
             Some(mut strip) => {
                 decorate_search_results(&mut strip, true, &state.affiliate_ctx);
                 let mut block = serde_json::json!({ "results": strip });
                 if let Some(arr_ref) = block.get("results").and_then(|v| v.as_array()) {
-                    let comparisons = build_offer_comparisons(arr_ref);
+                    let comparisons = build_offer_comparisons_for_query(arr_ref, &q_trimmed);
                     block["offer_comparisons"] = if comparisons.is_empty() {
                         serde_json::Value::Null
                     } else {
@@ -23047,14 +23895,25 @@ fn apply_search_intent_overrides(
                 q_lower.contains(s)
             }
         });
-        if has_comp_signal {
+        let or_sides_substantive = if let Some((l, r)) = q_lower.split_once(" or ") {
+            let side_ok = |s: &str| {
+                s.split_whitespace().any(|w| w.len() >= 2 && !matches!(
+                    w,
+                    "not" | "the" | "a" | "an" | "is" | "it" | "to" | "so" | "do" | "does"
+                ))
+            };
+            side_ok(l) && side_ok(r)
+        } else {
+            false
+        };
+        if has_comp_signal || or_sides_substantive {
             tracing::info!(
                 "INTENT OVERRIDE (DECISIVE): comparison query '{}' was '{}' (conf={:.3}) -> comparison",
                 q, intent.intent, intent.confidence
             );
             intent.intent = "comparison".to_string();
-            intent.confidence = intent.confidence.max(0.85);
-            intent.distribution.insert("comparison".to_string(), 0.85);
+            intent.confidence = intent.confidence.max(0.90);
+            intent.distribution.insert("comparison".to_string(), 0.90);
             if intent.distribution.get("informational").copied().unwrap_or(0.0) > 0.4 {
                 intent.distribution.insert("informational".to_string(), 0.15);
             }
@@ -23172,11 +24031,16 @@ fn apply_search_intent_overrides(
         // The classifier misses model-number patterns ("iphone 15", "iphone 16 pro max price",
         // "oneplus 12 price"). When a known brand+model pattern appears (and is not a
         // how-to/troubleshooting/comparison query), the intent is transactional.
+        let is_comparison_model_q = query_is_contrastive(&q_lower)
+            || q_has_word(&q_lower, "vs")
+            || q_has_word(&q_lower, "versus")
+            || q_lower.contains(" vs ")
+            || q_lower.contains(" versus ")
+            || q_lower.contains("compare ");
         let is_non_buying_model_q = q_lower.starts_with("how ")
             || q_lower.starts_with("why ")
             || q_lower.starts_with("what ")
-            || q_lower.contains(" vs ")
-            || q_lower.contains(" versus ")
+            || is_comparison_model_q
             || q_lower.contains("fix ")
             || q_lower.contains("reset ")
             || q_lower.contains("repair ")
