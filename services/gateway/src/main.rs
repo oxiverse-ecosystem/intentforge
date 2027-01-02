@@ -6166,6 +6166,81 @@ fn is_us_or_foreign_only_url_for_in(url: &str) -> bool {
     is_foreign_store_for_market(&url_host(url), url, None, "IN")
 }
 
+/// Storefront-shaped URL path (catalog / category / product listing) rather
+/// than an article, blog, support or wiki page. Used to decide whether a
+/// page's own price evidence describes a shop.
+fn looks_like_storefront_url(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    let path = lower
+        .split("://")
+        .nth(1)
+        .and_then(|s| s.find('/').map(|i| &s[i..]))
+        .unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    [
+        "/category",
+        "/categories",
+        "/collections",
+        "/brands",
+        "/products",
+        "/product/",
+        "/shop",
+        "/store",
+        "/c/",
+        "/w/",
+        "/f/",
+        "/catpage",
+        "/dp/",
+        "/buy",
+        "/cart",
+        "/p/",
+    ]
+    .iter()
+    .any(|m| path.contains(m))
+}
+
+/// Evidence rule with no host list: a page whose OWN snippet prices in a
+/// currency other than the request market's ("... $180 ..." on an IN request)
+/// is that currency's storefront.
+fn snippet_prices_in_foreign_currency(title: &str, content: &str, market: &str) -> bool {
+    if !market.eq_ignore_ascii_case("in") {
+        return false;
+    }
+    let blob = format!("{}\n{}", title, content);
+    let facts = extract_snippet_facts(&blob, "");
+    let curr = facts
+        .currency
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if curr.is_empty() || curr == "INR" {
+        return false;
+    }
+    facts.price.or(facts.price_low).map(|p| p > 0.0).unwrap_or(false)
+}
+
+/// Full market-compatibility evidence for ONE result row: the host-level rules
+/// (country-code TLD, exclusive national storefront, foreign path prefix) plus
+/// the row's own evidence — a storefront-shaped URL whose snippet prices in a
+/// foreign currency. The second rule needs no enumeration: any US/UK shop the
+/// index happens to hold is caught by the currency its own page shows.
+fn row_is_foreign_storefront_for_in(
+    url: &str,
+    title: &str,
+    content: &str,
+    currency: Option<&str>,
+) -> bool {
+    let host = url_host(url);
+    if is_foreign_store_for_market(&host, url, currency, "IN") {
+        return true;
+    }
+    if is_non_merchant_url(url, title) || is_comparison_junk_host(&host) {
+        return false;
+    }
+    looks_like_storefront_url(url) && snippet_prices_in_foreign_currency(title, content, "IN")
+}
+
 /// The registrable label of a host (`www.nike.com` -> `nike`), used to pair a
 /// global storefront with its regional alternate.
 fn registrable_label(host: &str) -> Option<String> {
@@ -6348,7 +6423,7 @@ fn spawn_comparison_evidence_tasks(
     if side_groups.len() != 2 || side_groups[0].is_empty() || side_groups[1].is_empty() {
         return None;
     }
-    let fetch_limit = 40usize;
+    let fetch_limit = 60usize;
     let joint = format!(
         "{} vs {} review",
         side_groups[0].join(" "),
@@ -6447,9 +6522,18 @@ async fn apply_comparison_evidence(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut added = 0usize;
+    // Independent discussion threads get their OWN slots, separate from the
+    // general evidence cap. Measured on the local index: a comparison query
+    // returns 6+ spec/editorial pages that score above a Reddit thread, so the
+    // flat `added >= 4` cap filled every slot with marketing comparisons before
+    // the thread was ever reached (0 Reddit/XDA in the response even though
+    // both threads were candidates).
+    let mut added_other = 0usize;
+    let mut added_discussion = 0usize;
+    let mut other_front: Vec<MergedResult> = Vec::new();
+    let mut discussion_front: Vec<MergedResult> = Vec::new();
     for c in candidates {
-        if added >= 4 {
+        if added_other >= 4 && added_discussion >= 2 {
             break;
         }
         if results.iter().any(|r| r.url == c.url) {
@@ -6465,6 +6549,13 @@ async fn apply_comparison_evidence(
         let covers_both = has_l && has_r;
         let is_discussion = is_community_evidence_host(&host);
         if !covers_both && !(is_discussion && (has_l || has_r)) {
+            continue;
+        }
+        if is_discussion {
+            if added_discussion >= 2 {
+                continue;
+            }
+        } else if added_other >= 4 {
             continue;
         }
         if is_comparison_junk_host(&host) {
@@ -6488,7 +6579,7 @@ async fn apply_comparison_evidence(
         if !title_ok {
             continue;
         }
-        results.insert(0, MergedResult {
+        let entry = MergedResult {
             url: c.url,
             title: c.title,
             content: c.content,
@@ -6504,8 +6595,22 @@ async fn apply_comparison_evidence(
             engine_trust_mult: 1.0,
             commerce: None,
             commerce_provenance: None,
-        });
-        added += 1;
+        };
+        if is_discussion {
+            discussion_front.push(entry);
+            added_discussion += 1;
+        } else {
+            other_front.push(entry);
+            added_other += 1;
+        }
+    }
+    // Editorial/retail evidence first, then the first-hand threads on top of it
+    // so the community discussion is actually in the returned top results.
+    for r in other_front.into_iter().rev() {
+        results.insert(0, r);
+    }
+    for r in discussion_front.into_iter().rev() {
+        results.insert(0, r);
     }
 }
 
@@ -6665,7 +6770,7 @@ fn post_filter_search_results(
     if is_india_geo && results.len() > 2 {
         let in_friendly: Vec<MergedResult> = results
             .iter()
-            .filter(|r| !is_us_or_foreign_only_url_for_in(&r.url))
+            .filter(|r| !row_is_foreign_storefront_for_in(&r.url, &r.title, &r.content, r.currency.as_deref()))
             .cloned()
             .collect();
         if in_friendly.len() >= 2 {
@@ -6677,7 +6782,7 @@ fn post_filter_search_results(
         if is_india_geo && results.len() > min_in_keep {
             let in_friendly: Vec<MergedResult> = results
                 .iter()
-                .filter(|r| !is_us_or_foreign_only_url_for_in(&r.url))
+                .filter(|r| !row_is_foreign_storefront_for_in(&r.url, &r.title, &r.content, r.currency.as_deref()))
                 .cloned()
                 .collect();
             if in_friendly.len() >= min_in_keep {
@@ -6774,7 +6879,7 @@ fn post_filter_search_results(
         if is_india_geo && results.len() > 2 {
             let in_friendly: Vec<MergedResult> = results
                 .iter()
-                .filter(|r| !is_us_or_foreign_only_url_for_in(&r.url))
+                .filter(|r| !row_is_foreign_storefront_for_in(&r.url, &r.title, &r.content, r.currency.as_deref()))
                 .cloned()
                 .collect();
             if in_friendly.len() >= 2 {
@@ -6915,6 +7020,12 @@ fn keep_in_merged_offer(r: &MergedResult) -> bool {
     if is_foreign_store_for_market(&host, &r.url, curr_early, "IN") {
         return false;
     }
+    if looks_like_storefront_url(&r.url)
+        && !is_non_merchant_url(&r.url, &r.title)
+        && snippet_prices_in_foreign_currency(&r.title, &r.content, "IN")
+    {
+        return false;
+    }
     let comm_price = r.commerce.as_ref().and_then(|c| c.data.as_ref()).and_then(|d| d.price);
     let has_price = comm_price.is_some() || r.price.is_some();
     let curr = r
@@ -6994,12 +7105,12 @@ const MAINPATH_ENRICH_CAP_MS: u64 = 2500;
 /// this budget instead of each carrying an independent literal, so a slow
 /// upstream or a retry chain can never push the response past the target by
 /// summing separate allowances.
-const REQUEST_BUDGET_MS: u64 = 3500;
+const REQUEST_BUDGET_MS: u64 = 3200;
 
 /// Time held back out of `REQUEST_BUDGET_MS` for merge, ranking, evidence
 /// assembly, serialization and the network hop back to the caller. Upstream
 /// branches are clamped to `remaining - RESPONSE_RESERVE_MS`.
-const RESPONSE_RESERVE_MS: u64 = 650;
+const RESPONSE_RESERVE_MS: u64 = 600;
 
 // The shared ingress deadline. Installed once per request by
 // `ingress_deadline_mw`, read (never required) by any helper that schedules
@@ -18464,7 +18575,7 @@ impl Drop for DedupGuard {
 /// Share of the ingress budget held back so that, when the main pipeline
 /// overruns, a local-index salvage pass still has room to return partial
 /// results before the caller's deadline.
-const SALVAGE_RESERVE_MS: u64 = 550;
+const SALVAGE_RESERVE_MS: u64 = 500;
 
 /// Mark a response as partial (deadline salvage) without changing its shape.
 fn mark_partial_response(json: &mut serde_json::Value, reason: &str) {
@@ -18479,6 +18590,44 @@ fn mark_partial_response(json: &mut serde_json::Value, reason: &str) {
 /// response past the budget (research: "outer guards matter"; "Return marked
 /// partial results"). /shopping shares this path because it calls this
 /// function directly.
+/// Run the local-index fast pipeline as the deadline salvage, HARD-bounded by
+/// the request's remaining ingress time. A salvage pass that is itself
+/// unbounded (`fetch_json_budgeted` carried literal 1500/1200 ms timeouts and
+/// comparison evidence waited another 700 ms) is what turned a 2.7 s pipeline
+/// overrun into a 4.3-5.3 s response: the guard fired on time and then the
+/// fallback spent another 1.5-2.3 s. The salvage now gets only what is left on
+/// the deadline, and when even that is gone the caller gets a marked partial
+/// instead of a late body.
+async fn salvage_fast_bounded(
+    state: Arc<AppState>,
+    params: SearchParams,
+    headers: HeaderMap,
+    hard: Duration,
+    reason: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let budget = hard.saturating_sub(Duration::from_millis(40));
+    if budget >= Duration::from_millis(60) {
+        if let Ok((st, Json(mut json))) = tokio::time::timeout(
+            budget,
+            handle_search_fast(axum::extract::State(state), JsonQuery(params), headers),
+        )
+        .await
+        {
+            mark_partial_response(&mut json, reason);
+            return (st, json);
+        }
+    }
+    (
+        axum::http::StatusCode::OK,
+        serde_json::json!({
+            "partial": true,
+            "partial_reason": reason,
+            "results": [],
+            "count": 0,
+        }),
+    )
+}
+
 async fn handle_search(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     JsonQuery(params): JsonQuery<SearchParams>,
@@ -18502,9 +18651,12 @@ async fn handle_search(
     let salvage_headers = headers.clone();
     let salvage_state = state.clone();
     if guard < Duration::from_millis(80) {
-        let (st, mut json) = handle_search_fast(axum::extract::State(state), JsonQuery(salvage_params), salvage_headers).await;
-        mark_partial_response(&mut json, "deadline_exhausted");
-        return (st, json);
+        let (st, mut json) =
+            salvage_fast_bounded(salvage_state, salvage_params, salvage_headers, remaining, "deadline_exhausted").await;
+        if json.get("partial").is_none() {
+            mark_partial_response(&mut json, "deadline_exhausted");
+        }
+        return (st, Json(json));
     }
     match tokio::time::timeout(
         guard,
@@ -18516,13 +18668,13 @@ async fn handle_search(
                 "SEARCH DEADLINE: pipeline did not finish within {:?}; serving local partial results",
                 guard
             );
-            let (st, mut json) = handle_search_fast(
-                axum::extract::State(salvage_state),
-                JsonQuery(salvage_params),
-                salvage_headers,
-            ).await;
-            mark_partial_response(&mut json, "pipeline_over_budget");
-            (st, json)
+            let hard_left = deadline_remaining().unwrap_or(Duration::from_millis(120));
+            let (st, mut json) =
+                salvage_fast_bounded(salvage_state, salvage_params, salvage_headers, hard_left, "pipeline_over_budget").await;
+            if json.get("partial").is_none() {
+                mark_partial_response(&mut json, "pipeline_over_budget");
+            }
+            (st, Json(json))
         }
     }
 }
@@ -25209,6 +25361,25 @@ fn fast_cache_key(q: &str, limit: usize) -> String {
     format!("fast:v3:{}:{}", q.trim().to_lowercase(), limit)
 }
 
+/// Local-index lookup budget for `/search/fast`, clamped to the request's
+/// residual ingress time. The fast path is also the deadline salvage for
+/// `/search`; its lookups used literal 1500/1200 ms timeouts that could run
+/// long after the deadline had passed. `None` means there is no time left for
+/// the lookup at all (skip it instead of waiting).
+fn fast_index_budget_ms(desired_ms: u64) -> Option<u64> {
+    match deadline_remaining() {
+        Some(rem) => {
+            let ms = (rem.as_millis() as u64).saturating_sub(80).min(desired_ms);
+            if ms >= 60 {
+                Some(ms)
+            } else {
+                None
+            }
+        }
+        None => Some(desired_ms),
+    }
+}
+
 async fn handle_search_fast(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     JsonQuery(params): JsonQuery<SearchParams>,
@@ -25311,11 +25482,14 @@ async fn handle_search_fast(
         ),
         None => indexer_url.clone(),
     };
-    let first_pass = fetch_json_budgeted::<Vec<IndexerResult>>(
-        state.http_client.clone(),
-        indexer_url.clone(),
-        1500,
-    ).await;
+    let first_pass = match fast_index_budget_ms(1500) {
+        Some(ms) => fetch_json_budgeted::<Vec<IndexerResult>>(
+            state.http_client.clone(),
+            indexer_url.clone(),
+            ms,
+        ).await,
+        None => None,
+    };
     let results = match first_pass {
         Some(rows) if !rows.is_empty() => {
             tracing::info!("fast local index: {} raw row(s) for '{}'", rows.len(), index_q);
@@ -25323,11 +25497,14 @@ async fn handle_search_fast(
         }
         first => {
             let reason = if first.is_none() { "timeout" } else { "empty" };
-            let second = fetch_json_budgeted::<Vec<IndexerResult>>(
-                state.http_client.clone(),
-                raw_indexer_url.clone(),
-                1200,
-            ).await;
+            let second = match fast_index_budget_ms(1200) {
+                Some(ms) => fetch_json_budgeted::<Vec<IndexerResult>>(
+                    state.http_client.clone(),
+                    raw_indexer_url.clone(),
+                    ms,
+                ).await,
+                None => None,
+            };
             tracing::warn!(
                 "fast local index {} for stripped query '{}'; raw retry returned {} row(s)",
                 reason,
@@ -25432,8 +25609,7 @@ async fn handle_search_fast(
         let non_foreign: Vec<MergedResult> = results
             .iter()
             .filter(|r| {
-                let h = url_host(&r.url);
-                !is_foreign_store_for_market(&h, &r.url, r.currency.as_deref(), "IN")
+                !row_is_foreign_storefront_for_in(&r.url, &r.title, &r.content, r.currency.as_deref())
             })
             .cloned()
             .collect();
@@ -25507,6 +25683,54 @@ async fn handle_search_fast(
             results = filtered;
         }
     }
+    // Zero-network shopping block: priced rows already returned by the local
+    // index are real offers, so the fast path — which is also the deadline
+    // salvage answer for /search and /shopping — surfaces cards instead of an
+    // empty strip. Nothing is fetched: the indexed price/currency on the row is
+    // the whole evidence. Built BEFORE the display truncation from every row
+    // the lookup returned (the priced storefront row is often ranked below the
+    // top 10 editorial pages: measured for "wireless earbuds" — 0 priced rows in
+    // the top 10, 2 in the fetched 40), and gated on the query anchor so an
+    // unrelated priced product in a loose match never turns into a card.
+    let fast_shopping_block = {
+        let priced_rows: Vec<serde_json::Value> = results
+            .iter()
+            .filter_map(|r| {
+                let price: f64 = r.price.as_deref()?.trim().parse::<f64>().ok()?;
+                if !(price > 0.0) {
+                    return None;
+                }
+                if !row_mentions_query_anchor(&q_lower, &r.title, &r.content, &r.url) {
+                    return None;
+                }
+                let curr = r.currency.as_deref().unwrap_or("").trim().to_uppercase();
+                if curr.is_empty() {
+                    return None;
+                }
+                if is_non_merchant_url(&r.url, &r.title) {
+                    return None;
+                }
+                if is_listing_or_filter_url(&r.url, &r.title) {
+                    return None;
+                }
+                let mut v = serde_json::to_value(r).ok()?;
+                v["commerce"] = serde_json::json!({
+                    "url": r.url,
+                    "data": { "price": price, "currency": curr },
+                });
+                Some(v)
+            })
+            .collect();
+        select_shopping_strip_for_geo(
+            &priced_rows,
+            state.commerce_config.mainpath_top_n,
+            Some(geo_cc.as_str()),
+        )
+        .map(|mut strip| {
+            decorate_search_results(&mut strip, true, &state.affiliate_ctx);
+            serde_json::json!({ "results": strip })
+        })
+    };
     results.truncate(limit);
     let mut response = serde_json::json!({
         "source": "local",
@@ -25517,6 +25741,9 @@ async fn handle_search_fast(
         "results": results,
         "count": results.len(),
     });
+    if let Some(block) = fast_shopping_block {
+        response["shopping"] = block;
+    }
     if fast_is_comparison_q {
         let sides = comparison_side_terms(&q);
         if sides.len() == 2 {
@@ -31625,8 +31852,12 @@ mod deadline_propagation_tests {
                 });
                 let (remaining, capped) = handle.await.expect("spawned task must not panic");
                 assert!(remaining <= Duration::from_millis(1200));
-                // 1200ms remaining - 650ms response reserve = at most 550ms.
-                assert!(capped <= Duration::from_millis(551), "capped budget was {:?}", capped);
+                // 1200ms remaining minus the response reserve (RESPONSE_RESERVE_MS).
+                assert!(
+                    capped <= Duration::from_millis(1200 - RESPONSE_RESERVE_MS + 1),
+                    "capped budget was {:?}",
+                    capped
+                );
                 assert!(capped < Duration::from_millis(10_000));
             })
             .await;
