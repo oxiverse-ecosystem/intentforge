@@ -644,7 +644,17 @@ fn model_variant_words() -> &'static [&'static str] {
 }
 
 fn model_tokenize(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
+    let mut normalized = String::with_capacity(s.len() + 8);
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '+' && i > 0 && chars[i - 1].is_ascii_alphanumeric() {
+            normalized.push_str(" plus ");
+        } else {
+            normalized.push(ch);
+        }
+    }
+    normalized
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| w.to_lowercase())
         .collect()
@@ -667,6 +677,25 @@ fn model_brand_lexicon() -> &'static Vec<String> {
 
 /// Extract the (brand, model number, variant) constraints a query makes.
 /// Pure and data-driven: brands come from exact_model_brands.json.
+/// Strip budget phrases ("boat under 2000", "earbuds below ₹1,500") before
+/// querying the local indexer in `/search/fast`. The indexed trust schema does
+/// not include the bare budget number in product titles, so leaving it in the
+/// BM25 query promotes category/blog pages that contain "under 2000" verbatim
+/// over the actual product listings — which the post-filter then caps by
+/// price anyway. The caller still uses the original query for the budget cap,
+/// model constraints, and intent classification.
+fn strip_budget_phrase_for_index(query: &str) -> String {
+    static RE_BUDGET: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE_BUDGET.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:under|below|less\s+than|less\s+then|up\s*to|upto|within|max(?:imum)?|budget(?:\s+of)?)\s*(?:rs\.?|inr|₹|\$)?\s*\d[\d,]*(?:\.\d+)?\s*(?:k|rs\.?|inr|rupees)?\b"
+        ).unwrap()
+    });
+    let cleaned = re.replace_all(query, " ");
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() { query.to_string() } else { cleaned }
+}
+
 fn query_model_constraints(query: &str) -> Vec<ModelConstraint> {
     let toks = model_tokenize(query);
     let brands = model_brand_lexicon();
@@ -701,11 +730,14 @@ fn query_model_constraints(query: &str) -> Vec<ModelConstraint> {
             && t.chars().any(|c| c.is_ascii_digit())
             && t.chars().any(|c| c.is_ascii_alphabetic())
         {
+            let variant = toks.get(i + 1)
+                .filter(|v| model_variant_words().contains(&v.as_str()))
+                .cloned();
             out.push(ModelConstraint {
                 brand: String::new(),
                 raw_token: t.clone(),
                 number: model_digits(t),
-                variant: None,
+                variant,
             });
         }
         i += 1;
@@ -717,35 +749,59 @@ fn query_model_constraints(query: &str) -> Vec<ModelConstraint> {
 /// brand appears with the requested number adjacent (and the variant matches).
 /// Returns None when the title does not mention the brand at all (not evidence
 /// of a mismatch).
+fn model_variant_matches(title_tokens: &[String], pos: usize, want: &Option<String>) -> bool {
+    let next = title_tokens.get(pos + 1).map(|s| s.as_str());
+    match (want, next) {
+        (Some(v), Some(tv)) => tv == v,
+        (None, Some(tv)) => !model_variant_words().contains(&tv),
+        (None, None) => true,
+        (Some(_), None) => false,
+    }
+}
+
 fn title_model_satisfies(title_tokens: &[String], c: &ModelConstraint) -> Option<bool> {
+    // Exact normalized token identity: "12R"/"12r" must NOT satisfy "12".
+    // Digit-prefix comparison (model_digits) was too loose and let the official
+    // "OnePlus 12R" hint fill a "OnePlus 12" query.
     if c.brand.is_empty() {
-        let present = title_tokens.iter().any(|t| t == &c.raw_token);
-        return Some(present);
+        for (i, t) in title_tokens.iter().enumerate() {
+            if t == &c.raw_token {
+                if model_variant_matches(title_tokens, i, &c.variant) {
+                    return Some(true);
+                }
+            }
+        }
+        return Some(false);
     }
     let mut saw_brand = false;
+    let mut brand_saw_other_model = false;
     for (i, tok) in title_tokens.iter().enumerate() {
         if tok != &c.brand { continue; }
         saw_brand = true;
         for j in (i + 1)..(i + 3).min(title_tokens.len()) {
             let tj = &title_tokens[j];
-            if model_digits(tj) == c.number && tj.chars().any(|ch| ch.is_ascii_digit()) {
-                let next = title_tokens.get(j + 1).map(|s| s.as_str());
-                let variant_ok = match (&c.variant, next) {
-                    (Some(v), Some(tv)) => tv == v,
-                    (None, Some(tv)) => !model_variant_words().contains(&tv),
-                    (None, None) => true,
-                    (Some(_), None) => false,
-                };
-                return Some(variant_ok);
+            if is_model_token(tj) && tj.chars().any(|ch| ch.is_ascii_digit()) {
+                if tj == &c.raw_token {
+                    return Some(model_variant_matches(title_tokens, j, &c.variant));
+                }
+                brand_saw_other_model = true;
+                break;
             }
         }
     }
-    if saw_brand && !c.number.is_empty() {
-        // The brand is named but with a different model (or none) — but only
-        // treat "brand present, requested model absent" as a mismatch when the
-        // query's number is not present anywhere in the title at all.
-        let number_anywhere = title_tokens.iter().any(|t| model_digits(t) == c.number);
-        return Some(number_anywhere);
+    if brand_saw_other_model {
+        return Some(false);
+    }
+    // Brand may be mentioned several tokens before the model ("Samsung launches
+    // Galaxy S24") — accept the exact raw model token anywhere in the title, but
+    // still reject another model in the brand's immediate window above.
+    if saw_brand {
+        if let Some(pos) = title_tokens.iter().position(|t| t == &c.raw_token) {
+            return Some(model_variant_matches(title_tokens, pos, &c.variant));
+        }
+        if !c.number.is_empty() {
+            return Some(false);
+        }
     }
     None
 }
@@ -929,7 +985,8 @@ struct SearxVideoResponse {
 fn parent_category(intent: &str) -> String {
     match intent {
         "navigational" => "navigational",
-        "informational" | "technical" | "how-to" | "comparison" | "fresh" | "local" => "informational",
+        "comparison" => "comparison",
+        "informational" | "technical" | "how-to" | "fresh" | "local" => "informational",
         "transactional" => "transactional",
         _ => "informational",
     }.to_string()
@@ -3554,23 +3611,50 @@ fn get_related_domains(domain: &str) -> Vec<String> {
 
 fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
     let lower = text.to_lowercase();
-    let amount_pat = r"(\d{1,3}(?:[.,]\d{3})*(?:\.\d{2})?|\d+(?:\.\d{2})?)";
+    let amount_pat = r"(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\b";
+
+    // Monthly EMI / installment figures are not purchase prices. Check the
+    // surrounding snippet window for every price pattern — not just the
+    // currency-prefix branch — so "easy EMI starting at ₹2,913/m" is skipped.
+    let is_emi_context = |start: usize, end: usize| -> bool {
+        let pre = &lower[start.saturating_sub(40)..start];
+        let post = &lower[end..lower.len().min(end + 20)];
+        pre.contains("emi")
+            || pre.contains("installment")
+            || pre.contains("instalment")
+            || pre.contains("monthly")
+            || post.starts_with("/m")
+            || post.starts_with("/mo")
+            || post.starts_with(" per month")
+            || post.starts_with(" p.m")
+            || post.starts_with(" emi")
+            || post.starts_with("/month")
+    };
 
     // 1. Range pattern: "$10 - $20", "$100-$200", "₹1,000 - ₹2,000" -> low bound
+    // Require at least one explicit currency symbol/code so bare ranges like
+    // "4 - 5 hours" or "8 - 10 mins" are never misread as a price (e.g. ₹4).
     static RE_RANGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re_range = RE_RANGE.get_or_init(|| {
         regex::Regex::new(&format!(
-            r"(?i)(?:us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}\s*(?:-|to)\s*(?:us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}",
+            r"(?i)(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}\s*(?:-|to)\s*(us\s?\$|can\s?\$|au\s?\$|\$|€|£|¥|₹|₨|rs\.?\s?|pkr|inr|eur|gbp|usd)?\s*{}",
             amount_pat, amount_pat
         ))
         .unwrap()
     });
     if let Some(caps) = re_range.captures(&lower) {
-        if let Some(m) = caps.get(1) {
-            let raw = m.as_str().replace(',', "");
-            if let Ok(v) = raw.parse::<f64>() {
-                let currency = normalize_currency_str(caps.get(0).unwrap().as_str());
-                return Some(PriceInfo { amount: v, currency });
+        let has_curr = caps.get(1).is_some() || caps.get(3).is_some();
+        if has_curr {
+            let full_m = caps.get(0)?;
+            if is_emi_context(full_m.start(), full_m.end()) {
+                // Monthly EMI range — skip this match and try other patterns.
+            } else if let Some(m) = caps.get(2) {
+                let raw = m.as_str().replace(',', "");
+                if let Ok(v) = raw.parse::<f64>() {
+                    let curr_raw = caps.get(1).or_else(|| caps.get(3)).map(|c| c.as_str()).unwrap_or("");
+                    let currency = normalize_currency_str(curr_raw);
+                    return Some(PriceInfo { amount: v, currency });
+                }
             }
         }
     }
@@ -3585,11 +3669,14 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
         .unwrap()
     });
     if let Some(caps) = re1.captures(&lower) {
-        let curr_str = caps.get(1)?.as_str();
-        let raw = caps.get(2)?.as_str().replace(',', "");
-        if let Ok(v) = raw.parse::<f64>() {
-            let currency = normalize_currency_str(curr_str);
-            return Some(PriceInfo { amount: v, currency });
+        let m_full = caps.get(0)?;
+        if !is_emi_context(m_full.start(), m_full.end()) {
+            let curr_str = caps.get(1)?.as_str();
+            let raw = caps.get(2)?.as_str().replace(',', "");
+            if let Ok(v) = raw.parse::<f64>() {
+                let currency = normalize_currency_str(curr_str);
+                return Some(PriceInfo { amount: v, currency });
+            }
         }
     }
 
@@ -3603,11 +3690,14 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
         .unwrap()
     });
     if let Some(caps) = re2.captures(&lower) {
-        let raw = caps.get(1)?.as_str().replace(',', "");
-        let curr_str = caps.get(2)?.as_str();
-        if let Ok(v) = raw.parse::<f64>() {
-            let currency = normalize_currency_str(curr_str);
-            return Some(PriceInfo { amount: v, currency });
+        let full_m = caps.get(0)?;
+        if !is_emi_context(full_m.start(), full_m.end()) {
+            let raw = caps.get(1)?.as_str().replace(',', "");
+            let curr_str = caps.get(2)?.as_str();
+            if let Ok(v) = raw.parse::<f64>() {
+                let currency = normalize_currency_str(curr_str);
+                return Some(PriceInfo { amount: v, currency });
+            }
         }
     }
 
@@ -3621,11 +3711,14 @@ fn extract_price_from_text(text: &str) -> Option<PriceInfo> {
         .unwrap()
     });
     if let Some(caps) = re3.captures(&lower) {
-        let curr_str = caps.get(1).map(|m| m.as_str()).unwrap_or("usd");
-        let raw = caps.get(2)?.as_str().replace(',', "");
-        if let Ok(v) = raw.parse::<f64>() {
-            let currency = normalize_currency_str(curr_str);
-            return Some(PriceInfo { amount: v, currency });
+        let full_m = caps.get(0)?;
+        if !is_emi_context(full_m.start(), full_m.end()) {
+            let curr_str = caps.get(1).map(|m| m.as_str()).unwrap_or("usd");
+            let raw = caps.get(2)?.as_str().replace(',', "");
+            if let Ok(v) = raw.parse::<f64>() {
+                let currency = normalize_currency_str(curr_str);
+                return Some(PriceInfo { amount: v, currency });
+            }
         }
     }
 
@@ -4142,6 +4235,125 @@ fn build_offer_comparisons(results: &[serde_json::Value]) -> Vec<OfferComparison
         out.push(OfferComparison {
             product_id: Some(pid),
             id_kind: Some(kind),
+            offers: offers.into_iter().map(|(_, o)| o).collect(),
+            mixed_observation_times: mixed,
+        });
+    }
+    out
+}
+
+/// Query-aware fallback for merchant offer comparisons: when per-result
+/// gtin/sku/exact-title keys do not group the priced offers on a shopping
+/// response, group priced offers whose title/url match every topic token of
+/// the query (same currency) so identical product families across merchants
+/// still expose a comparison block.
+fn build_offer_comparisons_for_query(
+    results: &[serde_json::Value],
+    q: &str,
+) -> Vec<OfferComparison> {
+    use std::collections::HashMap;
+    let mut out = build_offer_comparisons(results);
+    if !out.is_empty() {
+        return out;
+    }
+    let q_lower = q.to_lowercase();
+    let toks: Vec<String> = q_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            w.len() >= 2
+                && !matches!(
+                    *w,
+                    "the" | "and" | "for" | "with" | "best" | "under" | "below"
+                        | "cheap" | "buy" | "price" | "online" | "india" | "near"
+                )
+        })
+        .map(|w| w.to_string())
+        .collect();
+    if toks.is_empty() {
+        return out;
+    }
+    let mut groups: HashMap<String, Vec<(Option<u64>, MerchantOffer)>> = HashMap::new();
+    for r in results {
+        let data = match r
+            .get("commerce")
+            .and_then(|c| c.get("data"))
+            .and_then(|d| d.as_object())
+        {
+            Some(d) => d,
+            None => continue,
+        };
+        let price = data.get("price").and_then(|v| v.as_f64());
+        if price.is_none() {
+            continue;
+        }
+        let blob = format!(
+            "{} {}",
+            r.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+            r.get("url").and_then(|v| v.as_str()).unwrap_or("")
+        )
+        .to_lowercase();
+        if !toks.iter().all(|t| blob.contains(t.as_str())) {
+            continue;
+        }
+        let currency = data
+            .get("currency")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let currency_key = currency
+            .as_deref()
+            .map(|c| c.trim().to_uppercase())
+            .unwrap_or_default();
+        let observed = r
+            .get("commerce")
+            .and_then(|c| c.get("observed_at"))
+            .and_then(json_get_u64);
+        let offer = MerchantOffer {
+            merchant: data
+                .get("merchant")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            url: r
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            price,
+            currency,
+            availability: data
+                .get("availability")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            condition: data
+                .get("condition")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            observed_at: observed,
+            source: r
+                .get("commerce")
+                .and_then(|c| c.get("source"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        };
+        groups
+            .entry(currency_key)
+            .or_default()
+            .push((observed, offer));
+    }
+    for (_curr, mut offers) in groups {
+        if offers.len() < 2 {
+            continue;
+        }
+        offers.sort_by(|a, b| match (a.1.price, b.1.price) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        let times: Vec<&Option<u64>> = offers.iter().map(|(o, _)| o).collect();
+        let first = times.first().and_then(|o| o.as_ref());
+        let mixed = times.iter().any(|o| o.as_ref() != first);
+        out.push(OfferComparison {
+            product_id: Some(q_lower.clone()),
+            id_kind: Some("query".to_string()),
             offers: offers.into_iter().map(|(_, o)| o).collect(),
             mixed_observation_times: mixed,
         });
@@ -5254,7 +5466,7 @@ fn is_editorial_or_review_page(url: &str, title: &str) -> bool {
     // Store search/product/category URLs (e.g. amazon.in/best-earbuds-under-2000-boat/s?k=...)
     // commonly use "/best-" or "Best ..." in SEO slugs; do not misclassify them as editorial.
     let is_store_listing_path = [
-        "/s?", "/dp/", "/gp/", "/p/", "/ip/", "/itm/",
+        "/s?", "/pr?", "/dp/", "/gp/", "/p/", "/ip/", "/itm/",
         "/products/", "/collections/", "/c/", "/bc/",
     ]
     .iter()
@@ -5262,12 +5474,16 @@ fn is_editorial_or_review_page(url: &str, title: &str) -> bool {
     if is_store_listing_path {
         return false;
     }
-    if url_l.contains("/best-") {
+    if url_l.contains("/best-") || url_l.contains("-vs-") {
         return true;
     }
     let editorial_title = title_l.contains("tested and reviewed")
         || title_l.contains("buying guide")
         || title_l.contains("we tested")
+        || title_l.contains(" vs ")
+        || title_l.contains(" versus ")
+        || title_l.contains("which is better")
+        || title_l.contains("comparison")
         || ((title_l.starts_with("best ") || title_l.contains("the best ") || title_l.contains("10 best ") || title_l.contains("6 best "))
             && (title_l.contains("202") || title_l.contains("review")));
     editorial_title
@@ -5751,14 +5967,52 @@ fn apply_snippet_commerce_fallback(results: &mut [serde_json::Value]) {
                     r["currency"] = serde_json::Value::String(c);
                 }
             }
+        } else if let Some(price) = r
+            .get("price")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+            .filter(|p| p.is_finite() && *p > 0.0)
+        {
+            // Local-index rows carry price/currency extracted from the crawled
+            // product page itself. Promote those trusted facts into a commerce
+            // block so the shopping strip can surface them (they were already
+            // verified against the page by the indexer — never guessed here).
+            let currency = r
+                .get("currency")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty());
+            if currency.is_some() {
+                let facts = OfferFacts {
+                    price: Some(price),
+                    currency: currency.clone(),
+                    ..OfferFacts::default()
+                };
+                let offer = CommerceOffer {
+                    url: Some(url.clone()),
+                    observed_at: Some(now_unix()),
+                    source: Some("indexer_extracted".to_string()),
+                    data: Some(facts.clone()),
+                };
+                if let Ok(v) = serde_json::to_value(&offer) {
+                    r["commerce"] = v;
+                }
+                r["commerce_provenance"] = serde_json::json!({
+                    "url": url,
+                    "observed_at": offer.observed_at,
+                    "source": "indexer_extracted",
+                    "data": facts,
+                });
+            }
+        }
+    }
+}
+
         }
     }
 }
 
 /// Geo-currency filter for `MergedResult` when `geo == "IN"`: drop `.pk` hosts,
-/// priced non-INR offers, and local-index rows explicitly tagged with a non-INR currency.
 fn keep_in_merged_offer(r: &MergedResult) -> bool {
-    if url_host(&r.url).ends_with(".pk") {
         return false;
     }
     let comm_price = r.commerce.as_ref().and_then(|c| c.data.as_ref()).and_then(|d| d.price);
@@ -6148,10 +6402,12 @@ async fn handle_shopping(
             // already-attached `commerce` blocks. Never reorders/reselects results.
             let (comparisons, fallback_strip) = match value.get("results").and_then(|v| v.as_array()) {
                 Some(arr_ref) => {
-                    let comps = build_offer_comparisons(arr_ref);
-                    let needs_strip = value
-                        .get("shopping")
-                        .map_or(true, |v| v.is_null() || v.get("results").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()));
+                    let comps = build_offer_comparisons_for_query(arr_ref, &q_key);
+                    let is_comparison_resp = value.get("intent").and_then(|v| v.as_str()) == Some("comparison");
+                    let needs_strip = !is_comparison_resp
+                        && value
+                            .get("shopping")
+                            .map_or(true, |v| v.is_null() || v.get("results").and_then(|r| r.as_array()).map_or(true, |a| a.is_empty()));
                     let strip = if needs_strip {
                         select_shopping_strip_for_geo(arr_ref, state.commerce_config.mainpath_top_n, geo_cc_owned.as_deref())
                     } else {
@@ -6990,7 +7246,7 @@ fn extract_nl_price_bound(q: &str) -> Option<(f32, String)> {
         "under", "below", "less than", "cheaper than", "max", "maximum", "at most", "no more than", "within", "up to", "around", "about", "budget",
     ];
     let lower_markers = ["over", "more than", "above", "minimum", "at least", "from"];
-    let amount_pat = r"(\d{1,3}(?:[.,]\d{3})*(?:\.\d{2})?|\d+(?:\.\d{2})?)";
+    let amount_pat = r"(\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\b";
     let currency_words = ["dollars", "dollar", "usd", "rupees", "rupee", "inr", "rs", "₹", "rs.", "euros", "euro", "eur", "pounds", "pound", "gbp", "yen", "jpy", "won", "krw", "$", "¥", "€", "£"];
     // Indian number units: "30 lakh" = 3,000,000; "5 crore" = 50,000,000.
     // The multiplier is applied to the parsed number before returning.
@@ -29232,7 +29488,9 @@ mod model_exactness_tests {
     fn raw_model_token_titles_are_checked() {
         let cs = query_model_constraints("oneplus vs s24");
         let c = cs.iter().find(|c| c.raw_token == "s24").unwrap();
-        assert_eq!(title_model_satisfies(&toks("Samsung Galaxy S24 Ultra review"), c), Some(true));
+        assert_eq!(title_model_satisfies(&toks("Samsung Galaxy S24 review"), c), Some(true));
+        assert_eq!(title_model_satisfies(&toks("Samsung Galaxy S24 Ultra review"), c), Some(false));
+        assert_eq!(title_model_satisfies(&toks("Samsung Galaxy S24+ review"), c), Some(false));
         assert_eq!(title_model_satisfies(&toks("Samsung Galaxy A37 review"), c), Some(false));
     }
 }
