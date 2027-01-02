@@ -45,6 +45,8 @@ def probe(base, route, query):
         with urlopen(url, timeout=18) as response:
             row['status'] = response.status
             row['cache'] = response.getheader('X-Cache')
+            row['market_headers'] = {k: v for k, v in response.getheaders()
+                                     if re.search('country|market|geo|locale', k, re.I)}
             body = response.read()
         row['seconds'] = round(time.perf_counter() - start, 5)
         data = json.loads(body)
@@ -52,6 +54,7 @@ def probe(base, route, query):
         links = [item.get('url') or item.get('link') or '' for item in results]
         row.update(keys=list(data), count=len(results), links=links,
                    warnings=data.get('warnings'),
+                   market={k: v for k, v in data.items() if re.search('country|geo|market|locale|region', k, re.I)},
                    domains=[urlsplit(link).hostname for link in links],
                    fields=dict(fields(data)), titles=[r.get('title') for r in results],
                    shape={k: len(v) for k, v in data.items() if isinstance(v, list)})
