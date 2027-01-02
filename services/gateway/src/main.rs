@@ -1232,6 +1232,13 @@ struct UnifiedResponse {
     /// IP geolocation of the requesting client (if GeoLite2 database available)
     #[serde(skip_serializing_if = "Option::is_none")]
     geo_location: Option<geoloc::GeoLocation>,
+    /// Effective market (ISO-3166 alpha-2) this response was filtered for:
+    /// explicit `?country=`/`?geo=`/`?cc=`/`?gl=` override, then IP geolocation,
+    /// then the deployment default market (`DEFAULT_MARKET_CC`) when the request
+    /// carries no geo signal at all (e.g. localhost). Always exposed top-level so
+    /// clients can see which market's storefront/currency rules were applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    market: Option<String>,
     /// If the original query was spell-corrected, the corrected version
     #[serde(skip_serializing_if = "Option::is_none")]
     spell_corrected_query: Option<String>,
@@ -6028,13 +6035,80 @@ fn cc_tld_of(host: &str) -> Option<String> {
     }
 }
 
+/// Deployment default market: the market a request is served for when it
+/// carries no geo signal at all (localhost / loopback / private IP / IP missing
+/// from GeoLite2). Exposed top-level on every search response as `market`, and
+/// used for every market filter (storefront exclusivity, currency, regional
+/// alternates) so the default behaves like a real market instead of filtering
+/// nothing.
+const DEFAULT_MARKET_CC: &str = "IN";
+
+/// Resolve the effective market (uppercase ISO-3166 alpha-2) for a request:
+/// the already-resolved geo (explicit override or IP lookup), else the
+/// deployment default market.
+fn effective_market_cc(geo: Option<&geoloc::GeoLocation>) -> String {
+    geo.and_then(|g| g.country_code.as_deref())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .map(|s| if s == "UK" { "GB".to_string() } else { s })
+        .unwrap_or_else(|| DEFAULT_MARKET_CC.to_string())
+}
+
+/// Data-driven market-exclusivity evidence (see data/commerce/market_hosts.json).
+#[derive(Deserialize, Default)]
+struct MarketHostsFile {
+    #[serde(default)]
+    storefront_hosts: HashMap<String, Vec<String>>,
+}
+
+fn market_hosts() -> &'static MarketHostsFile {
+    static CACHE: std::sync::OnceLock<MarketHostsFile> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        for base in ["data/commerce", "/app/data/commerce", "./data/commerce"] {
+            let path = format!("{}/market_hosts.json", base);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<MarketHostsFile>(&text) {
+                    return parsed;
+                }
+            }
+        }
+        MarketHostsFile::default()
+    })
+}
+
+/// Some market other than `market_cc` whose exclusive national storefront the
+/// host belongs to, if any (e.g. `walmart.com` -> `Some("us")`). Matches the
+/// host itself or a subdomain of a listed storefront, never a different
+/// regional domain (`amazon.in` does not match `amazon.com`).
+fn host_exclusive_to_other_market(host: &str, market_cc: &str) -> Option<String> {
+    if host.is_empty() {
+        return None;
+    }
+    let cfg = market_hosts();
+    for (owner_cc, hosts) in cfg.storefront_hosts.iter() {
+        if owner_cc.eq_ignore_ascii_case(market_cc) {
+            continue;
+        }
+        if hosts.iter().any(|d| {
+            let d = d.trim().to_lowercase();
+            !d.is_empty() && (host == d || host.ends_with(&format!(".{}", d)))
+        }) {
+            return Some(owner_cc.clone());
+        }
+    }
+    None
+}
+
 /// Market-compatibility evidence for a single result, with no live probes:
 ///   1. a country-code TLD other than the market's own,
 ///   2. a priced currency other than the market's own,
 ///   3. a foreign storefront path prefix on a global host (`nike.com/sg/...`),
-/// A `.com` on its own is market-neutral and is NOT treated as incompatible.
-/// No per-domain allow/deny list is consulted: every rule is evidence the
-/// candidate itself carries.
+///   4. a global `.com` host that is another market's exclusive national
+///      storefront (`walmart.com` for an IN request; evidence from
+///      data/commerce/market_hosts.json).
+/// A plain `.com` with none of the above is market-neutral and NOT treated as
+/// incompatible. No per-domain allow/deny list lives in code: every rule is
+/// evidence the candidate itself carries.
 fn is_foreign_store_for_market(
     host: &str,
     url: &str,
@@ -6049,6 +6123,9 @@ fn is_foreign_store_for_market(
         if tld != cc {
             return true;
         }
+    }
+    if host_exclusive_to_other_market(host, &cc).is_some() {
+        return true;
     }
     if cc == "in" {
         if let Some(cur) = currency {
@@ -6396,7 +6473,19 @@ async fn apply_comparison_evidence(
         if is_india_geo && is_us_or_foreign_only_url_for_in(&c.url) {
             continue;
         }
-        if !title_passes_model_constraints(q, &c.title) {
+        // Independent discussion threads (Reddit / XDA) are titled by opinion,
+        // not by the comparison headline, so they rarely repeat BOTH model
+        // numbers. The strict per-side model gate that guards marketing pages
+        // would reject every one of them (measured: 0 Reddit/XDA in top 10 for
+        // "iphone 15 vs pixel 9" even though the index holds such threads). Use
+        // the discussion relaxation for community hosts, the strict gate for
+        // everything else.
+        let title_ok = if is_discussion {
+            title_allowed_for_discussion_evidence(q, &c.title)
+        } else {
+            title_passes_model_constraints(q, &c.title)
+        };
+        if !title_ok {
             continue;
         }
         results.insert(0, MergedResult {
@@ -6440,6 +6529,49 @@ async fn augment_comparison_evidence(
     if let Some(ev) = spawn_comparison_evidence_tasks(http_client, q) {
         apply_comparison_evidence(ev, is_india_geo, results).await;
     }
+}
+
+/// Relaxed model gate for independent discussion evidence (Reddit / XDA): a
+/// thread must not be about a DIFFERENT model, but it does not have to repeat
+/// both sides' exact model numbers. Accepts
+///   * a satisfied constraint ("iPhone 15 ..." for `iphone 15`),
+///   * a side the title never mentions (one-sided threads are already gated by
+///     the coverage check in `apply_comparison_evidence`),
+///   * the requested model token next to its brand even with a variant suffix
+///     ("iPhone 15 Pro" for `iphone 15` — same model family), and
+///   * a brand-only mention with no model number ("Switched from Pixel to
+///     iPhone"), which is the normal shape of a discussion title.
+/// Rejects only a title that names the brand WITH a different model number
+/// ("Pixel 8" for `pixel 9`) or an explicit different-model token.
+fn title_allowed_for_discussion_evidence(q: &str, title: &str) -> bool {
+    let cs = query_model_constraints(q);
+    if cs.is_empty() {
+        return true;
+    }
+    let tt = model_tokenize(title);
+    for c in &cs {
+        match title_model_satisfies(&tt, c) {
+            Some(true) | None => {}
+            Some(false) => {
+                if tt.iter().any(|t| t == &c.raw_token) {
+                    // Requested model token is present (variant suffix allowed).
+                    continue;
+                }
+                let brand_with_other_model = !c.brand.is_empty()
+                    && tt.iter().enumerate().any(|(i, t)| {
+                        t == &c.brand
+                            && tt.iter()
+                                .skip(i + 1)
+                                .take(2)
+                                .any(|n| is_model_token(n) && n.chars().any(|ch| ch.is_ascii_digit()))
+                    });
+                if brand_with_other_model {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Hosts that carry first-hand user discussion / hands-on testing rather than
@@ -6526,6 +6658,20 @@ fn post_filter_search_results(
     }
 
     let q_lower = q.to_lowercase();
+    // Market filter applies to EVERY intent: on the IN market a US-exclusive
+    // storefront (`walmart.com`, `bestbuy.com`, `amazon.com`, `nike.com`, ...)
+    // is as foreign as a `.pk` host or a USD-priced page, not only on
+    // transactional queries. Fail-open: never shrink below 2 results.
+    if is_india_geo && results.len() > 2 {
+        let in_friendly: Vec<MergedResult> = results
+            .iter()
+            .filter(|r| !is_us_or_foreign_only_url_for_in(&r.url))
+            .cloned()
+            .collect();
+        if in_friendly.len() >= 2 {
+            *results = in_friendly;
+        }
+    }
     if intent == "transactional" && !query_is_contrastive(q) {
         let min_in_keep = if filter_off_brand { 1 } else { 2 };
         if is_india_geo && results.len() > min_in_keep {
@@ -6886,6 +7032,26 @@ fn cap_to_deadline(desired: Duration) -> Duration {
 fn cap_to_deadline_raw(desired: Duration) -> Duration {
     match deadline_remaining() {
         Some(remaining) => desired.min(remaining),
+        None => desired,
+    }
+}
+
+/// Time held back from optional POST-ASSEMBLY work (deep-result fetch,
+/// commerce enrichment, local-index shopping-strip lookup) for final JSON
+/// serialization, affiliate decoration, and the response hop.
+const POST_ASSEMBLY_RESERVE_MS: u64 = 150;
+
+/// Budget for optional decoration work that runs AFTER the ranked results are
+/// assembled. It is clamped to the request's remaining ingress time minus a
+/// serialization reserve: once the deadline is spent the budget is zero and the
+/// decoration is skipped, so it can never extend the response past the target.
+/// With no ingress deadline installed (background work, tests) `desired` is
+/// returned unchanged.
+fn post_assembly_budget(desired: Duration) -> Duration {
+    match deadline_remaining() {
+        Some(remaining) => {
+            desired.min(remaining.saturating_sub(Duration::from_millis(POST_ASSEMBLY_RESERVE_MS)))
+        }
         None => desired,
     }
 }
@@ -7296,7 +7462,7 @@ async fn handle_shopping(
                     .and_then(|g| g.country_code)
             })
         })
-        .unwrap_or_else(|| "NONE".to_string());
+        .unwrap_or_else(|| DEFAULT_MARKET_CC.to_string());
     let limit_key = params.limit.or(params.count).or(params.n).unwrap_or(24);
     let offset_key = params.offset.unwrap_or(0);
     let shopping_cache_key = format!("shopping:{}:{}:{}:{}", q_key, geo_key, limit_key, offset_key);
@@ -7327,7 +7493,13 @@ async fn handle_shopping(
     let geo_cc_owned = value
         .pointer("/geo_location/country_code")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| {
+            value
+                .get("market")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
     let mut shopping_filtered_count: Option<usize> = None;
 
     let results_attached = match value.get_mut("results").and_then(|v| v.as_array_mut()) {
@@ -18224,6 +18396,7 @@ fn make_error_response(query: &str, error_code: &str, message: &str, is_junk: bo
         deep_result: None,
         results: vec![],
         geo_location: None,
+        market: Some(effective_market_cc(None)),
         spell_corrected_query: None,
         error: Some(error_code.to_string()),
         message: Some(message.to_string()),
@@ -18463,6 +18636,14 @@ async fn handle_search_inner(
         })
     };
 
+    // Effective market for this request: explicit override or IP geo, else the
+    // deployment default market (IN). Every market filter below uses this value
+    // and the response exposes it top-level as `market`, so a localhost request
+    // with no geo signal is still visibly served for the default market instead
+    // of silently skipping market filtering.
+    let effective_market = effective_market_cc(geo_location.as_ref());
+    let market_is_india = effective_market == "IN";
+
     // 0b. Cache key geometry. The lookup itself happens AFTER spell correction
     // (see 0b.5) so the key is built from the CORRECTED query -- otherwise
     // "biryani recipie" and "biryani recipe" are two cache entries and two full
@@ -18475,11 +18656,7 @@ async fn handle_search_inner(
         (None, None) => "all".to_string(),
         (l, o) => format!("l{}_o{}", l.unwrap_or(24), o.unwrap_or(0)),
     };
-    let geo_key = geo_location
-        .as_ref()
-        .and_then(|g| g.country_code.as_deref())
-        .unwrap_or("none")
-        .to_string();
+    let geo_key = effective_market.clone();
     // 0b.5: Spelling correction — correct misspellings before fan-out.
     // Done BEFORE the cache lookup and BEFORE the semaphore acquire, so the key
     // is the corrected query and a cache hit still costs no concurrency slot.
@@ -18509,6 +18686,7 @@ async fn handle_search_inner(
                     page_offset: Some(snap_offset),
                     has_more: Some(more),
                     snapshot_id: Some(id.to_string()),
+                    market: Some(effective_market.clone()),
                     ..Default::default()
                 };
                 let mut val = serde_json::to_value(response).unwrap_or_default();
@@ -18525,6 +18703,11 @@ async fn handle_search_inner(
     if let Some(cached) = state.cache.get(&cache_key) {
         tracing::info!("Cache hit for query: {}", q_corrected_cleaned);
         let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        if let Some(obj) = value.as_object_mut() {
+            if !obj.get("market").map(|v| v.is_string()).unwrap_or(false) {
+                obj.insert("market".to_string(), serde_json::json!(effective_market));
+            }
+        }
         let is_comm = value.get("intent").and_then(|v| v.as_str()) == Some("transactional")
             || is_exact_model_query(&q_corrected_cleaned.to_lowercase(), &state.exact_model_config)
             || state.commerce_signals.has_transactional_keyword(&q_corrected_cleaned);
@@ -18562,6 +18745,9 @@ async fn handle_search_inner(
                     obj.insert("limit".to_string(), serde_json::json!(req_limit));
                     obj.insert("offset".to_string(), serde_json::json!(req_offset));
                     obj.insert("has_more".to_string(), serde_json::json!(total > 0 && req_offset + req_limit < total));
+                    if !obj.get("market").map(|v| v.is_string()).unwrap_or(false) {
+                        obj.insert("market".to_string(), serde_json::json!(effective_market));
+                    }
                 }
                 let page_json = serde_json::to_string(&parsed).unwrap_or_default();
                 state.cache.put(cache_key.clone(), page_json, Duration::from_secs(300));
@@ -20453,11 +20639,7 @@ async fn handle_search_inner(
     // fan-out returned zero community hosts now gets the same bounded retry as
     // any other intent, still clamped to the request deadline.
     let needs_forum_expansion = has_forum_expansion && !has_forum_results;
-    let is_india_geo_retry = geo_location
-        .as_ref()
-        .and_then(|g| g.country_code.as_deref())
-        .map(|c| c.eq_ignore_ascii_case("in"))
-        .unwrap_or(false);
+    let is_india_geo_retry = market_is_india;
     let clean_merchant_count = web_results
         .iter()
         .filter(|r| {
@@ -22733,11 +22915,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
             results = filtered;
         }
     }
-    let handle_search_india_geo = geo_location
-        .as_ref()
-        .and_then(|g| g.country_code.as_deref())
-        .map(|c| c.eq_ignore_ascii_case("in"))
-        .unwrap_or(false);
+    let handle_search_india_geo = market_is_india;
     if intent.intent == "comparison" || query_is_contrastive(&q_trimmed) {
         match comparison_evidence {
             Some(ev) => apply_comparison_evidence(ev, handle_search_india_geo, &mut results).await,
@@ -23015,9 +23193,12 @@ let mut results = match tokio::task::spawn_blocking(move || {
         intent.commercial_score,
     );
 
-    // Keep total /search latency under 4s by capping post-fan-out enrichment to the
-    // remaining budget inside a 3700ms target and running deep+shopping in parallel.
-    let remaining_for_post_ms = 3700u64.saturating_sub(request_started.elapsed().as_millis() as u64);
+    // Optional post-assembly work (deep target, shopping enrichment, strip
+    // lookup) is clamped to the time actually left before the request's ingress
+    // deadline — never to a fresh literal allowance — so decoration running
+    // after the results are assembled cannot push the response past the target.
+    let remaining_for_post_ms = post_assembly_budget(Duration::from_millis(1000))
+        .as_millis() as u64;
 
     let deep_fut = async {
         let Some((deep_target_url, deep_target_title, deep_target_domain)) = deep_target_info else {
@@ -23107,16 +23288,15 @@ let mut results = match tokio::task::spawn_blocking(move || {
         // the 3.7s latency target: when the search phase itself takes >3.7s the old
         // `remaining_for_post_ms` was 0, so no page was ever fetched and the shopping
         // block vanished. The request's overall 30s budget still gates it.
-        let wall_left_ms = commerce_wall_for_elapsed(request_started.elapsed())
+        // The network enrichment pass is optional decoration, so it may only
+        // use time that is still left before the ingress deadline (minus the
+        // serialization reserve). Once the deadline is spent this is zero and
+        // the pass is skipped; snippet-only price extraction below always runs
+        // and needs no network.
+        let wall_left_ms = post_assembly_budget(Duration::from_millis(600))
+            .min(commerce_wall_for_elapsed(request_started.elapsed()))
             .as_millis() as u64;
-        // Keep total /search latency bounded: the network enrichment pass is an
-        // optional decoration layer, so it only gets time left inside a ~2.8s
-        // response target (capped at 600ms). Snippet-only price extraction below
-        // always runs and needs no network. Previously a fixed 1500ms window
-        // added the full budget to every commercial query because a single slow
-        // merchant fetch held the wave to the deadline.
-        let shop_budget_ms = cap_to_deadline_raw(Duration::from_millis(600))
-            .as_millis() as u64;
+        let shop_budget_ms = wall_left_ms;
         let enrichment_budget_ms = shop_budget_ms.min(wall_left_ms);
         // Rows in the enrich window that still have NO commerce block. Only
         // those need a page fetch; a row that already carries pre-indexed facts
@@ -23187,7 +23367,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
                 }
             }
         }
-        let geo_cc = geo_location.as_ref().and_then(|g| g.country_code.as_deref());
+        let geo_cc = Some(effective_market.as_str());
         let mut shop_arr_for_strip = shop_arr.clone();
         // If the enriched top results only expose one merchant (or too few offers),
         // supplement the strip with priced INR products already in the local
@@ -23205,8 +23385,44 @@ let mut results = match tokio::task::spawn_blocking(move || {
         let needs_supplement = initial_strip.as_ref().map(|s| s.len() < state.commerce_config.mainpath_top_n).unwrap_or(true)
             || initial_hosts.len() < 2;
         if needs_supplement && !q_trimmed.is_empty() {
-            let idx_url = format!("{}/search?q={}&limit=60", indexer_url(), urlencoding::encode(&q_trimmed));
-            if let Some(rows) = fetch_json_budgeted::<Vec<IndexerResult>>(client.clone(), idx_url, 350).await {
+            // The local-index strip supplement is optional decoration too: it
+            // may only spend time still left before the ingress deadline, never
+            // extend the response past it.
+            let supp_budget_ms = post_assembly_budget(Duration::from_millis(450))
+                .as_millis() as u64;
+            // Candidate index queries: the budget phrase stripped ("boat
+            // earbuds under 2000" -> "boat earbuds"), the verbatim query, and
+            // the category expansion the intent engine already produced. One
+            // bare lookup on the raw query is why the strip collapsed to a
+            // single coupon for "boat under 2000" even though the index carries
+            // priced boAt rows for the expanded form.
+            let mut supp_queries: Vec<String> = Vec::new();
+            let stripped_supp = strip_budget_phrase_for_index(q_trimmed);
+            for cand in [stripped_supp.as_str(), q_trimmed]
+                .into_iter()
+                .chain(intent.expanded_queries.iter().map(|s| s.as_str()))
+            {
+                let c = cand.trim();
+                if c.is_empty() || supp_queries.iter().any(|s| s.eq_ignore_ascii_case(c)) {
+                    continue;
+                }
+                supp_queries.push(c.to_string());
+                if supp_queries.len() >= 4 {
+                    break;
+                }
+            }
+            if supp_budget_ms >= 60 {
+            let supp_started = std::time::Instant::now();
+            let q_anchor = q_trimmed.to_lowercase();
+            let mut seen_supp: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for sq in supp_queries.iter() {
+            let spent = supp_started.elapsed().as_millis() as u64;
+            if spent >= supp_budget_ms {
+                break;
+            }
+            let left_ms = (supp_budget_ms - spent).max(60).min(350);
+            let idx_url = format!("{}/search?q={}&limit=60", indexer_url(), urlencoding::encode(sq));
+            if let Some(rows) = fetch_json_budgeted::<Vec<IndexerResult>>(client.clone(), idx_url, left_ms).await {
                 let is_in = geo_cc.map(|c| c.eq_ignore_ascii_case("in")).unwrap_or(false);
                 let bound = intent
                     .structured_constraints
@@ -23215,6 +23431,8 @@ let mut results = match tokio::task::spawn_blocking(move || {
                     .or_else(|| intent.structured_constraints.price_max.map(|v| v as f64));
                 for row in rows {
                     let Some(price) = row.price else { continue };
+                    if !row_mentions_query_anchor(&q_anchor, &row.title, &row.content, &row.url) { continue; }
+                    if !seen_supp.insert(row.url.clone()) { continue; }
                     if row.quality < 0.45 { continue; }
                     if let Some(b) = bound {
                         if price > b { continue; }
@@ -23243,6 +23461,14 @@ let mut results = match tokio::task::spawn_blocking(move || {
                         "commerce": { "url": row.url, "data": { "price": price, "currency": curr } },
                     }));
                 }
+            }
+            let priced_in_strip = select_shopping_strip_for_geo(&shop_arr_for_strip, state.commerce_config.mainpath_top_n, geo_cc)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            if priced_in_strip >= state.commerce_config.mainpath_top_n {
+                break;
+            }
+            }
             }
         }
         let strip = select_shopping_strip_for_geo(&shop_arr_for_strip, state.commerce_config.mainpath_top_n, geo_cc);
@@ -23326,11 +23552,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
     // For Indian geo on commercial queries, filter out `.pk` and foreign-currency
     // priced offers (e.g. USD/EUR/CAD WDC boutiques) on `/search` just like `/shopping`
     // (fail-open if all results would be removed).
-    let is_india_geo = geo_location
-        .as_ref()
-        .and_then(|g| g.country_code.as_deref())
-        .map(|c| c.eq_ignore_ascii_case("in"))
-        .unwrap_or(false);
+    let is_india_geo = market_is_india;
     if is_commercial && is_india_geo {
         if paginated_results.iter().any(keep_in_merged_offer) {
             paginated_results.retain(keep_in_merged_offer);
@@ -23436,6 +23658,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
         deep_result,
         results: paginated_results,
         geo_location,
+        market: Some(effective_market.clone()),
         spell_corrected_query: if spell_changed { Some(q.clone()) } else { None },
         error,
         message,
@@ -25036,11 +25259,12 @@ async fn handle_search_fast(
         detect_explicit_location(&q)
             .and_then(|g| g.country_code)
             .map(|c| if c.eq_ignore_ascii_case("uk") { "GB".to_string() } else { c.to_ascii_uppercase() })
-    });
-    let is_india_geo = geo_cc
-        .as_deref()
-        .map(|c| c.eq_ignore_ascii_case("in"))
-        .unwrap_or(false);
+    })
+    // No geo signal at all (localhost / loopback): serve the deployment default
+    // market, the same market /search applies, so the fast path filters US-only
+    // storefronts instead of skipping market filtering entirely.
+    .unwrap_or_else(|| DEFAULT_MARKET_CC.to_string());
+    let is_india_geo = geo_cc.eq_ignore_ascii_case("in");
 
     // Check cache first
     let q_lower = q.to_lowercase();
@@ -25049,10 +25273,13 @@ async fn handle_search_fast(
     let cache_key = format!(
         "{}:{}",
         fast_cache_key(&q, limit),
-        geo_cc.as_deref().unwrap_or("NONE")
+        geo_cc
     );
     if let Some(cached) = state.cache.get(&cache_key) {
         let mut value: serde_json::Value = serde_json::from_str(&cached).unwrap_or(serde_json::json!({}));
+        if !value.get("market").map(|v| v.is_string()).unwrap_or(false) {
+            value["market"] = serde_json::json!(geo_cc);
+        }
         if let Some(arr) = value.get_mut("results").and_then(|r| r.as_array_mut()) {
             decorate_search_results(arr, is_fast_commercial, &state.affiliate_ctx);
         }
@@ -25286,6 +25513,7 @@ async fn handle_search_fast(
         "intent": fast_intent.intent,
         "category": parent_category(&fast_intent.intent),
         "confidence": fast_intent.confidence,
+        "market": geo_cc,
         "results": results,
         "count": results.len(),
     });
@@ -30740,6 +30968,73 @@ mod geo_default_regression_tests {
             assert!(is_inferred_location(q, &l),
                 "'{}' must treat {:?} as inferred", q, l.city);
         }
+    }
+}
+
+#[cfg(test)]
+mod round5_market_and_latency_tests {
+    use super::*;
+
+    #[test]
+    fn default_market_is_exposed_when_there_is_no_geo_signal() {
+        // localhost / loopback / IP missing from GeoLite2: the deployment default
+        // market must drive the filters AND be reported top-level, instead of
+        // silently filtering nothing (the round-4 geo leak).
+        assert_eq!(effective_market_cc(None), DEFAULT_MARKET_CC);
+        assert_eq!(DEFAULT_MARKET_CC, "IN");
+    }
+
+    #[test]
+    fn explicit_or_ip_geo_overrides_the_default_market() {
+        let us = geoloc::GeoLocation {
+            country_code: Some("us".to_string()),
+            country_name: Some("United States".to_string()),
+            region: None,
+            city: None,
+            postal_code: None,
+            latitude: None,
+            longitude: None,
+            time_zone: None,
+        };
+        assert_eq!(effective_market_cc(Some(&us)), "US");
+    }
+
+    #[test]
+    fn other_markets_exclusive_storefront_is_foreign() {
+        // Data-driven evidence (data/commerce/market_hosts.json): a `.com` US
+        // storefront is foreign for an IN request, while the regional domain is not.
+        assert_eq!(host_exclusive_to_other_market("www.walmart.com", "in").as_deref(), Some("us"));
+        assert_eq!(host_exclusive_to_other_market("www.amazon.com", "in").as_deref(), Some("us"));
+        assert_eq!(host_exclusive_to_other_market("www.amazon.in", "in"), None);
+        assert_eq!(host_exclusive_to_other_market("www.amazon.in", "us").as_deref(), Some("in"));
+        assert!(is_foreign_store_for_market("www.bestbuy.com", "https://www.bestbuy.com/site/x", None, "IN"));
+        assert!(is_foreign_store_for_market("www.nike.com", "https://www.nike.com/us/running", None, "IN"));
+        assert!(!is_foreign_store_for_market("www.flipkart.com", "https://www.flipkart.com/x", Some("INR"), "IN"));
+    }
+
+    #[test]
+    fn post_assembly_budget_never_exceeds_the_remaining_deadline() {
+        let desired = Duration::from_millis(600);
+        // No deadline installed (tests / background tasks): unchanged.
+        assert_eq!(post_assembly_budget(desired), desired);
+        // 400ms left minus the 150ms serialization reserve.
+        let future = std::time::Instant::now() + Duration::from_millis(400);
+        let budget = REQUEST_DEADLINE.sync_scope(future, || post_assembly_budget(desired));
+        assert_eq!(budget, Duration::from_millis(250));
+        // Deadline already spent: optional decoration is skipped entirely.
+        let past = std::time::Instant::now() - Duration::from_millis(10);
+        let zero = REQUEST_DEADLINE.sync_scope(past, || post_assembly_budget(desired));
+        assert_eq!(zero, Duration::from_millis(0));
+    }
+
+    #[test]
+    fn discussion_titles_survive_the_strict_model_gate() {
+        // Reddit/XDA threads are titled by opinion, not by the comparison
+        // headline, so the strict both-sides model gate rejected all of them.
+        assert!(title_allowed_for_discussion_evidence("iphone 15 vs pixel 9", "Switched from Pixel to iPhone - AMA"));
+        assert!(title_allowed_for_discussion_evidence("iphone 15 vs pixel 9", "iPhone 15 Pro long term review"));
+        // A thread about a DIFFERENT model is still rejected.
+        assert!(!title_allowed_for_discussion_evidence("iphone 15 vs pixel 9", "Pixel 8 review after 6 months"));
     }
 }
 
