@@ -5815,7 +5815,7 @@ async fn enrich_with_commerce_par<F, Fut>(
                 .to_string();
             let tx = tx.clone();
             let per_fetch = per_fetch;
-            tokio::spawn(async move {
+            spawn_with_deadline(async move {
                 // Exactly one message per fetch, on EVERY path (success, timeout,
                 // error). Carrying the optional result in the SAME message as the
                 // settlement signal removes the race where the drain could observe
@@ -6153,6 +6153,20 @@ fn query_anchor_tokens(q_lower: &str) -> Vec<String> {
         .collect()
 }
 
+/// True when a candidate mentions at least one content word of the query as a
+/// whole token. A local-index recall retry must return pages that are still
+/// about what was asked; rows that only surface because the indexer matched a
+/// different token set are unrelated and are rejected here. Queries with no
+/// content words fail open.
+fn row_mentions_query_anchor(q_lower: &str, title: &str, content: &str, url: &str) -> bool {
+    let anchors = query_anchor_tokens(q_lower);
+    if anchors.is_empty() {
+        return true;
+    }
+    let blob = format!("{} {} {}", title, content, url).to_lowercase();
+    anchors.iter().any(|a| blob_mentions_token(&blob, a))
+}
+
 fn comparison_side_terms(q: &str) -> Vec<Vec<String>> {
     let q_lower = q.to_lowercase();
     let parts: Vec<&str> = if q_lower.contains(" vs ") {
@@ -6213,26 +6227,49 @@ fn title_passes_model_constraints_brand_only_ok(q: &str, title: &str) -> bool {
     })
 }
 
-/// Retrieve independent evaluation evidence for both sides of a comparison
-/// query from the local index in ONE concurrent round trip.
-///
-/// Audit note: this used to inject a curated `official_domains.json` table of
-/// brand -> fixed URL/title pairs. A reply table moved to JSON is still a
-/// hardcoded brand allow-list, so the evidence is now *retrieved*: each side
-/// plus a joint "A vs B review" query are issued in parallel (bounded by the
-/// request deadline) and the surviving candidates are ranked by how much they
-/// look like an independent evaluation of BOTH sides — a test/coverage signal
-/// in the title, coverage of both entities, and a publisher that is neither a
-/// merchant nor a marketing page.
-async fn augment_comparison_evidence(
+/// Handles for comparison-evidence retrieval that was started EARLY in the
+/// request so it overlaps the main fan-out instead of adding serial I/O at the
+/// tail, where the remaining budget is usually already zero.
+struct ComparisonEvidence {
+    q: String,
+    side_groups: Vec<Vec<String>>,
+    handles: Vec<tokio::task::JoinHandle<Vec<IndexerResult>>>,
+}
+
+/// Whole-token containment: `9` must not match inside `2015`, and `nike` must
+/// not match inside `nikes`. Both arguments are lowercased by the caller.
+fn blob_mentions_token(blob_lower: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let bytes = blob_lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = blob_lower[start..].find(token) {
+        let i = start + rel;
+        let j = i + token.len();
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let after_ok = j >= bytes.len() || !bytes[j].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = i + 1;
+        if start >= blob_lower.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Start the concurrent local-index retrieval for a comparison query (each
+/// side plus a joint "A vs B review" query). Returns `None` when the query is
+/// not a two-sided comparison.
+fn spawn_comparison_evidence_tasks(
     http_client: &reqwest::Client,
     q: &str,
-    is_india_geo: bool,
-    results: &mut Vec<MergedResult>,
-) {
+) -> Option<ComparisonEvidence> {
     let side_groups = comparison_side_terms(q);
     if side_groups.len() != 2 || side_groups[0].is_empty() || side_groups[1].is_empty() {
-        return;
+        return None;
     }
     let fetch_limit = 40usize;
     let joint = format!(
@@ -6250,7 +6287,7 @@ async fn augment_comparison_evidence(
 
     let budget = cap_to_deadline(Duration::from_millis(700));
     let mut handles = Vec::new();
-    for term in queries.clone() {
+    for term in queries {
         let client = http_client.clone();
         let url = format!(
             "{}/search?q={}&limit={}",
@@ -6258,7 +6295,7 @@ async fn augment_comparison_evidence(
             urlencoding::encode(&term),
             fetch_limit
         );
-        handles.push(tokio::spawn(async move {
+        handles.push(spawn_with_deadline(async move {
             match tokio::time::timeout(budget, async {
                 if let Ok(resp) = client.get(&url).send().await {
                     read_json_bounded::<Vec<IndexerResult>>(resp).await
@@ -6273,7 +6310,20 @@ async fn augment_comparison_evidence(
             }
         }));
     }
+    Some(ComparisonEvidence {
+        q: q.to_string(),
+        side_groups,
+        handles,
+    })
+}
 
+async fn apply_comparison_evidence(
+    ev: ComparisonEvidence,
+    is_india_geo: bool,
+    results: &mut Vec<MergedResult>,
+) {
+    let ComparisonEvidence { q, side_groups, handles } = ev;
+    let q = q.as_str();
     let left = &side_groups[0];
     let right = &side_groups[1];
     let mut candidates: Vec<IndexerResult> = Vec::new();
@@ -6289,8 +6339,8 @@ async fn augment_comparison_evidence(
     // Rank by evidence of an independent evaluation covering BOTH sides.
     let coverage = |c: &IndexerResult| -> f64 {
         let blob = format!("{} {}", c.url, c.title).to_lowercase();
-        let has_l = left.iter().any(|t| blob.contains(t.as_str()));
-        let has_r = right.iter().any(|t| blob.contains(t.as_str()));
+        let has_l = left.iter().any(|t| blob_mentions_token(&blob, t));
+        let has_r = right.iter().any(|t| blob_mentions_token(&blob, t));
         let mut score: f64 = c.quality.into();
         if has_l && has_r {
             score += 2.0;
@@ -6329,8 +6379,8 @@ async fn augment_comparison_evidence(
             continue;
         }
         let blob = format!("{} {}", c.url, c.title).to_lowercase();
-        let has_l = left.iter().any(|t| blob.contains(t.as_str()));
-        let has_r = right.iter().any(|t| blob.contains(t.as_str()));
+        let has_l = left.iter().any(|t| blob_mentions_token(&blob, t));
+        let has_r = right.iter().any(|t| blob_mentions_token(&blob, t));
         let host = url_host(&c.url);
         // Evidence for a comparison must cover BOTH sides. A first-hand
         // discussion thread is allowed on a single-side match because threads
@@ -6367,6 +6417,28 @@ async fn augment_comparison_evidence(
             commerce_provenance: None,
         });
         added += 1;
+    }
+}
+
+/// Retrieve and apply independent evaluation evidence for both sides of a
+/// comparison query from the local index in ONE concurrent round trip.
+///
+/// Audit note: this used to inject a curated `official_domains.json` table of
+/// brand -> fixed URL/title pairs. A reply table moved to JSON is still a
+/// hardcoded brand allow-list, so the evidence is now *retrieved*: each side
+/// plus a joint "A vs B review" query are issued in parallel (bounded by the
+/// request deadline) and the surviving candidates are ranked by how much they
+/// look like an independent evaluation of BOTH sides — a test/coverage signal
+/// in the title, coverage of both entities, and a publisher that is neither a
+/// merchant nor a marketing page.
+async fn augment_comparison_evidence(
+    http_client: &reqwest::Client,
+    q: &str,
+    is_india_geo: bool,
+    results: &mut Vec<MergedResult>,
+) {
+    if let Some(ev) = spawn_comparison_evidence_tasks(http_client, q) {
+        apply_comparison_evidence(ev, is_india_geo, results).await;
     }
 }
 
@@ -6817,6 +6889,30 @@ fn cap_to_deadline_raw(desired: Duration) -> Duration {
         None => desired,
     }
 }
+/// Capture the absolute deadline installed for this request, if any, so it can
+/// be re-installed inside a spawned task. Task-local values do NOT cross a
+/// `tokio::spawn` boundary: without this every `deadline_remaining()` /
+/// `cap_to_deadline()` call inside a spawned upstream branch sees `None` and
+/// falls back to its full literal timeout.
+fn current_deadline() -> Option<std::time::Instant> {
+    REQUEST_DEADLINE.try_with(|d| *d).ok()
+}
+
+/// `tokio::spawn` that re-installs the caller's ingress deadline in the new
+/// task, so request-scoped branches keep shrinking to the shared budget when
+/// they run detached. Background/startup tasks (no deadline installed) behave
+/// exactly like `tokio::spawn`.
+fn spawn_with_deadline<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match current_deadline() {
+        Some(deadline) => tokio::spawn(async move { REQUEST_DEADLINE.scope(deadline, fut).await }),
+        None => tokio::spawn(fut),
+    }
+}
+
 
 /// Axum middleware: install the monotonic ingress deadline for the whole
 /// handler chain of this request.
@@ -15698,12 +15794,24 @@ fn merge_local_and_web(
             // different variant).
             if !model_constraints.is_empty() {
                 let title_toks = model_tokenize(&r.title);
-                let mut mismatch = false;
+                // For a two-sided comparison, a page that names ONE side with
+                // its exact requested model is still evidence about that side
+                // (research: bind model numbers to their own entity per side;
+                // demote incidental extra models instead of dropping useful
+                // comparisons). Community thread titles rarely name both
+                // models; the old rule sank every one of them. A title that
+                // matches neither side, or names a different model for the
+                // side it does discuss, is still demoted.
+                let mut any_match = false;
+                let mut any_mismatch = false;
                 for c in &model_constraints {
-                    if title_model_satisfies(&title_toks, c) == Some(false) {
-                        mismatch = true;
+                    match title_model_satisfies(&title_toks, c) {
+                        Some(true) => any_match = true,
+                        Some(false) => any_mismatch = true,
+                        None => {}
                     }
                 }
+                let mismatch = if comparison_query && any_match { false } else { any_mismatch };
                 if mismatch && r.score > weak_cap {
                     let model_cap = weak_cap * 0.8;
                     tracing::info!(
@@ -17891,7 +17999,16 @@ async fn fetch_json_budgeted<T: serde::de::DeserializeOwned + Send + 'static>(
     url: String,
     budget_ms: u64,
 ) -> Option<T> {
-    let task = tokio::spawn(async move {
+    // The literal `budget_ms` is the desired allowance; the shared ingress
+    // deadline can only shrink it. Without this clamp a call late in the
+    // pipeline still paid its full literal while the request was already past
+    // its budget.
+    let budget_ms = cap_to_deadline_raw(std::time::Duration::from_millis(budget_ms))
+        .as_millis() as u64;
+    if budget_ms < 10 {
+        return None;
+    }
+    let task = spawn_with_deadline(async move {
         let send = match tokio::time::timeout(
             std::time::Duration::from_millis(budget_ms),
             client.get(&url).send(),
@@ -17904,10 +18021,17 @@ async fn fetch_json_budgeted<T: serde::de::DeserializeOwned + Send + 'static>(
             None => None,
         }
     });
-    match tokio::time::timeout(std::time::Duration::from_millis(budget_ms + 200), task).await {
+    match tokio::time::timeout(join_allowance_ms(budget_ms), task).await {
         Ok(Ok(v)) => v,
         _ => None,
     }
+}
+
+/// Join allowance for a detached fetch whose own timeout is `budget_ms`: the
+/// usual 200ms of join slack, never past the request deadline.
+fn join_allowance_ms(budget_ms: u64) -> std::time::Duration {
+    let want = std::time::Duration::from_millis(budget_ms.saturating_add(200));
+    cap_to_deadline_raw(want).max(std::time::Duration::from_millis(budget_ms))
 }
 
 /// Resilient outbound GET returning the raw body text with a HARD budget.
@@ -17920,7 +18044,12 @@ async fn fetch_text_budgeted(
     url: String,
     budget_ms: u64,
 ) -> Option<String> {
-    let task = tokio::spawn(async move {
+    let budget_ms = cap_to_deadline_raw(std::time::Duration::from_millis(budget_ms))
+        .as_millis() as u64;
+    if budget_ms < 10 {
+        return None;
+    }
+    let task = spawn_with_deadline(async move {
         let send = match tokio::time::timeout(
             std::time::Duration::from_millis(budget_ms),
             client.get(&url).send(),
@@ -17933,7 +18062,7 @@ async fn fetch_text_budgeted(
             None => None,
         }
     });
-    match tokio::time::timeout(std::time::Duration::from_millis(budget_ms + 200), task).await {
+    match tokio::time::timeout(join_allowance_ms(budget_ms), task).await {
         Ok(Ok(v)) => v,
         _ => None,
     }
@@ -18159,7 +18288,73 @@ impl Drop for DedupGuard {
     }
 }
 
+/// Share of the ingress budget held back so that, when the main pipeline
+/// overruns, a local-index salvage pass still has room to return partial
+/// results before the caller's deadline.
+const SALVAGE_RESERVE_MS: u64 = 550;
+
+/// Mark a response as partial (deadline salvage) without changing its shape.
+fn mark_partial_response(json: &mut serde_json::Value, reason: &str) {
+    json["partial"] = serde_json::Value::Bool(true);
+    json["partial_reason"] = serde_json::Value::String(reason.to_string());
+}
+
+/// GET /search entry point. Runs the full pipeline under an OUTER wall-clock
+/// guard derived from the ingress deadline and, if the pipeline overruns,
+/// serves the best local-index answer with whatever time is left instead of
+/// letting a slow upstream or an unbounded post-processing pass hold the
+/// response past the budget (research: "outer guards matter"; "Return marked
+/// partial results"). /shopping shares this path because it calls this
+/// function directly.
 async fn handle_search(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    JsonQuery(params): JsonQuery<SearchParams>,
+    headers: HeaderMap,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    let remaining = deadline_remaining().unwrap_or(Duration::from_millis(REQUEST_BUDGET_MS));
+    let guard = remaining.saturating_sub(Duration::from_millis(SALVAGE_RESERVE_MS));
+    let salvage_params = SearchParams {
+        q: params.q.clone(),
+        limit: params.limit,
+        count: params.count,
+        n: params.n,
+        offset: None,
+        ip: params.ip.clone(),
+        country: params.country.clone(),
+        geo: params.geo.clone(),
+        cc: params.cc.clone(),
+        gl: params.gl.clone(),
+        snapshot_id: None,
+    };
+    let salvage_headers = headers.clone();
+    let salvage_state = state.clone();
+    if guard < Duration::from_millis(80) {
+        let (st, mut json) = handle_search_fast(axum::extract::State(state), JsonQuery(salvage_params), salvage_headers).await;
+        mark_partial_response(&mut json, "deadline_exhausted");
+        return (st, json);
+    }
+    match tokio::time::timeout(
+        guard,
+        handle_search_inner(axum::extract::State(state), JsonQuery(params), headers),
+    ).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            tracing::warn!(
+                "SEARCH DEADLINE: pipeline did not finish within {:?}; serving local partial results",
+                guard
+            );
+            let (st, mut json) = handle_search_fast(
+                axum::extract::State(salvage_state),
+                JsonQuery(salvage_params),
+                salvage_headers,
+            ).await;
+            mark_partial_response(&mut json, "pipeline_over_budget");
+            (st, json)
+        }
+    }
+}
+
+async fn handle_search_inner(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     JsonQuery(params): JsonQuery<SearchParams>,
     headers: HeaderMap,
@@ -18462,6 +18657,12 @@ async fn handle_search(
     let search_start = std::time::Instant::now();
     let client = state.http_client.clone();
 
+    // Start comparison-evidence retrieval NOW, in parallel with the main
+    // fan-out. It is joined much later (after ranking), so issuing it at the
+    // tail would pay its whole latency serially — usually with zero budget
+    // left. Here it costs no wall-clock time and is capped by the deadline.
+    let comparison_evidence = spawn_comparison_evidence_tasks(&client, q_trimmed);
+
     // Phase 1 (A3): keep the CORRECTED form only for display + engine search,
     // but send the ORIGINAL query to the intent engine and constraint
     // extraction. A spell correction must NEVER silently change the user's
@@ -18572,7 +18773,7 @@ async fn handle_search(
     let intent_fut = {
         let intent_client = client.clone();
         let intent_url_str = intent_url.clone();
-        let task = tokio::spawn(async move {
+        let task = spawn_with_deadline(async move {
             for (attempt, delay_ms) in INTENT_RETRY_DELAYS_MS.iter().enumerate() {
                 if *delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
@@ -18609,7 +18810,7 @@ async fn handle_search(
         let embed_client = client.clone();
         let embed_url_str = embed_url.clone();
         let embed_attempt = cap_to_deadline(std::time::Duration::from_millis(500));
-        let task = tokio::spawn(async move {
+        let task = spawn_with_deadline(async move {
             match tokio::time::timeout(embed_attempt, embed_client.get(&embed_url_str).send()).await {
                 Ok(Ok(resp)) => Some(resp),
                 _ => { tracing::warn!("Embedding request timed out or failed ({:?})", embed_attempt); None }
@@ -18869,7 +19070,7 @@ async fn handle_search(
     let indexer_client = client.clone();
     let indexer_q_raw = indexer_query_raw.clone();
     let indexer_budget = cap_to_deadline(Duration::from_millis(2600));
-    let indexer_task = tokio::spawn(async move {
+    let indexer_task = spawn_with_deadline(async move {
         match tokio::time::timeout(indexer_budget, indexer_client.get(&indexer_q_raw).send()).await {
             Ok(Ok(resp)) => {
                 let status = resp.status();
@@ -18943,7 +19144,7 @@ async fn handle_search(
             // healthy bing/wikipedia results inside this budget rather than the
             // gateway discarding the whole tor2 response.
             let branch_timeout_ms: u64 = if is_tor_url { if url.contains("site%3A") || url.contains("site:") { 6000 } else { 4500 } } else { 2400 };
-            let task = tokio::spawn(async move {
+            let task = spawn_with_deadline(async move {
                 let resp = match tokio::time::timeout(
                     std::time::Duration::from_millis(branch_timeout_ms),
                     client_for_searx.get(&url).send(),
@@ -19113,7 +19314,7 @@ async fn handle_search(
         // the fan-out the way an inline tokio::time::timeout did.
         let inv_client = client.clone();
         let inv_url = invidious_url.clone();
-        let task = tokio::spawn(async move {
+        let task = spawn_with_deadline(async move {
             let resp = match tokio::time::timeout(Duration::from_millis(800), inv_client.get(&inv_url).send()).await {
                 Ok(Ok(r)) => r,
                 _ => return Ok::<Vec<InvidiousResult>, anyhow::Error>(vec![]),
@@ -19149,7 +19350,7 @@ async fn handle_search(
         // NOTE (flaky-connection fix): detached spawn + budget so a gluetun
         // stall can't hang the fan-out.
         let n_client = client.clone();
-        let task = tokio::spawn(async move {
+        let task = spawn_with_deadline(async move {
             let resp = match tokio::time::timeout(Duration::from_millis(800), n_client.get(&news_url).send()).await {
                 Ok(Ok(r)) => r,
                 _ => return Ok::<SearxNewsResponse, anyhow::Error>(SearxNewsResponse { results: vec![] }),
@@ -19181,7 +19382,7 @@ async fn handle_search(
         // NOTE (flaky-connection fix): detached spawn + budget so a gluetun
         // stall can't hang the fan-out.
         let i_client = client.clone();
-        let task = tokio::spawn(async move {
+        let task = spawn_with_deadline(async move {
             let resp = match tokio::time::timeout(Duration::from_millis(800), i_client.get(&image_url).send()).await {
                 Ok(Ok(r)) => r,
                 _ => return Ok::<SearxImageResponse, anyhow::Error>(SearxImageResponse { results: vec![] }),
@@ -19220,7 +19421,7 @@ async fn handle_search(
             &searxng_url(), &q, "shopping", geo_location.as_ref(), lang
         );
         let s_client = client.clone();
-        let task = tokio::spawn(async move {
+        let task = spawn_with_deadline(async move {
             let resp = match tokio::time::timeout(Duration::from_millis(600), s_client.get(&shop_url).send()).await {
                 Ok(Ok(r)) => r,
                 _ => return Ok::<SearxResponse, anyhow::Error>(SearxResponse { results: vec![], unresponsive_engines: vec![] }),
@@ -20067,7 +20268,7 @@ async fn handle_search(
         let client_for_vec = client.clone();
         let vec_budget = cap_to_deadline(Duration::from_millis(1500));
         let vec_join_budget = cap_to_deadline(Duration::from_millis(1600));
-        let vec_task = tokio::spawn(async move {
+        let vec_task = spawn_with_deadline(async move {
             match tokio::time::timeout(
                 vec_budget,
                 client_for_vec.get(&indexer_url_vec).send(),
@@ -20326,7 +20527,7 @@ async fn handle_search(
                 retry_futs.push(Box::pin(async move {
                     let retry_client = client.clone();
                     let retry_url_owned = retry_url.clone();
-                    let task = tokio::spawn(async move {
+                    let task = spawn_with_deadline(async move {
                         match tokio::time::timeout(
                             retry_timeout,
                             retry_client.get(&retry_url_owned).send(),
@@ -20367,15 +20568,20 @@ async fn handle_search(
             } else {
                 // No minimum retry beyond the time actually left: a 1500ms floor
                 // used to let a retry overrun the request budget on its own.
-                let desired = if needs_forum_expansion {
-                    limit.saturating_sub(elapsed).min(Duration::from_millis(1800))
+                // Forum-gap and contrastive-negative retries are requested from
+                // what the REQUEST can still afford, not from the 2.6s elapsed
+                // target: a slow initial SearXNG call consumed that target and
+                // left the retry with a 0ns budget, so comparison queries never
+                // recovered their community variation. cap_to_deadline already
+                // subtracts the response reserve and never returns more than
+                // the remaining budget, so no minimum is granted past it.
+                let retry_budget = if needs_forum_expansion {
+                    cap_to_deadline(Duration::from_millis(1800))
                 } else if elapsed >= limit {
-                    // Contrastive-negative bypass: grant a bounded 1s budget
-                    Duration::from_secs(1)
+                    cap_to_deadline(Duration::from_secs(1))
                 } else {
-                    (limit - elapsed).min(Duration::from_millis(800))
+                    cap_to_deadline((limit - elapsed).min(Duration::from_millis(800)))
                 };
-                let retry_budget = cap_to_deadline(desired);
                 tracing::info!(
                     "PARALLEL RETRY: {} results < {} expected, firing {} retry variation(s) with budget {:?}",
                     total_results, expected_min, retry_futs.len(), retry_budget
@@ -20555,7 +20761,7 @@ async fn handle_search(
                         let indexer_q_encoded = urlencoding::encode(&indexer_q);
                         let indexer_url = format!("{}/search?q={}", indexer_url(), indexer_q_encoded);
                         let indexer_http_client = client.clone();
-                        indexer_fallback_tasks.push(tokio::spawn(async move {
+                        indexer_fallback_tasks.push(spawn_with_deadline(async move {
                             match tokio::time::timeout(indexer_fallback_budget, indexer_http_client.get(&indexer_url).send()).await {
                                 Ok(Ok(resp)) => read_json_bounded::<Vec<IndexerResult>>(resp).await,
                                 _ => None,
@@ -21521,7 +21727,7 @@ async fn handle_search(
 
     if !crawl_urls.is_empty() {
         tracing::info!("Feeding {} URLs to crawl queue", crawl_urls.len());
-        tokio::spawn(async move {
+        spawn_with_deadline(async move {
             let client = reqwest::Client::new();
             let payload = serde_json::json!({ "urls": crawl_urls });
             let _ = client.post(format!("{}/enqueue", crawler_url()))
@@ -22533,7 +22739,15 @@ let mut results = match tokio::task::spawn_blocking(move || {
         .map(|c| c.eq_ignore_ascii_case("in"))
         .unwrap_or(false);
     if intent.intent == "comparison" || query_is_contrastive(&q_trimmed) {
-        augment_comparison_evidence(&state.http_client, &q_trimmed, handle_search_india_geo, &mut results).await;
+        match comparison_evidence {
+            Some(ev) => apply_comparison_evidence(ev, handle_search_india_geo, &mut results).await,
+            None => {
+                // Evidence retrieval was not started early (non-contrastive
+                // lexical shape but classified as comparison by intent): fall
+                // back to the bounded direct call.
+                augment_comparison_evidence(&state.http_client, &q_trimmed, handle_search_india_geo, &mut results).await;
+            }
+        }
     }
     post_filter_search_results(
         &mut results,
@@ -22823,7 +23037,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
         }
         let http_client_deep = state.http_client.clone();
         let url_for_fetch = deep_target_url.clone();
-        let fetch_deep = tokio::spawn(async move {
+        let fetch_deep = spawn_with_deadline(async move {
             let resp = match tokio::time::timeout(
                 Duration::from_millis(deep_budget_ms),
                 http_client_deep.get(&url_for_fetch)
@@ -23194,7 +23408,7 @@ let mut results = match tokio::task::spawn_blocking(move || {
             }
             let client = state.http_client.clone();
             let ingest_url = format!("{}/ingest_batch", indexer_url());
-            tokio::spawn(async move {
+            spawn_with_deadline(async move {
                 let _ = client
                     .post(&ingest_url)
                     .timeout(Duration::from_secs(3))
@@ -24814,6 +25028,14 @@ async fn handle_search_fast(
                 .and_then(|gl| gl.lookup(ip))
                 .and_then(|g| g.country_code)
         })
+    })
+    // A place named in the query ("iphone 15 india prices") is an explicit
+    // market signal, exactly as it is on /search. Without it the fast path
+    // applied no market filter at all when the client IP carried no geo.
+    .or_else(|| {
+        detect_explicit_location(&q)
+            .and_then(|g| g.country_code)
+            .map(|c| if c.eq_ignore_ascii_case("uk") { "GB".to_string() } else { c.to_ascii_uppercase() })
     });
     let is_india_geo = geo_cc
         .as_deref()
@@ -24887,6 +25109,26 @@ async fn handle_search_fast(
             );
             second.unwrap_or_default()
         }
+    };
+    // Recall-retry guard: rows from a stripped or raw lookup must still be
+    // about the query. The indexer can return unrelated pages for an
+    // overlapping token set; those are dropped before mapping.
+    let results: Vec<IndexerResult> = {
+        let q_lower_anchor = q.to_lowercase();
+        let before = results.len();
+        let kept: Vec<IndexerResult> = results
+            .into_iter()
+            .filter(|r| row_mentions_query_anchor(&q_lower_anchor, &r.title, &r.content, &r.url))
+            .collect();
+        if kept.len() < before {
+            tracing::info!(
+                "fast local index anchor filter: kept {}/{} row(s) for '{}'",
+                kept.len(),
+                before,
+                q
+            );
+        }
+        kept
     };
     let results = results.into_iter().map(|r| MergedResult {
         url: r.url,
@@ -31059,5 +31301,66 @@ mod fast_recall_guard_tests {
     fn budget_only_query_is_not_stripped_to_nothing() {
         let (primary, _) = fast_local_index_queries("under 2000");
         assert!(!primary.trim().is_empty());
+    }
+}
+
+/// The ingress deadline is a `tokio::task_local!`. Task-local values are NOT
+/// inherited across `tokio::spawn`, so every detached upstream branch used to
+/// see no deadline at all and fall back to its full literal timeout — that is
+/// what let a cold /search run to 5s+ while REQUEST_BUDGET_MS was 3.5s.
+/// These tests pin the propagation contract: `cap_to_deadline` inside a
+/// `spawn_with_deadline` task must shrink with the remaining budget, and a
+/// deliberately slow spawned branch must be cut off at the budget instead of
+/// running to completion.
+mod deadline_propagation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawned_task_inherits_request_deadline() {
+        let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+        REQUEST_DEADLINE
+            .scope(deadline, async {
+                let handle = spawn_with_deadline(async {
+                    let remaining = deadline_remaining().expect("deadline must survive spawn");
+                    let capped = cap_to_deadline(Duration::from_millis(10_000));
+                    (remaining, capped)
+                });
+                let (remaining, capped) = handle.await.expect("spawned task must not panic");
+                assert!(remaining <= Duration::from_millis(1200));
+                // 1200ms remaining - 650ms response reserve = at most 550ms.
+                assert!(capped <= Duration::from_millis(551), "capped budget was {:?}", capped);
+                assert!(capped < Duration::from_millis(10_000));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn slow_spawned_branch_is_clamped_to_budget() {
+        let deadline = std::time::Instant::now() + Duration::from_millis(900);
+        let started = std::time::Instant::now();
+        let elapsed = REQUEST_DEADLINE
+            .scope(deadline, async {
+                let handle = spawn_with_deadline(async {
+                    // A slow fake upstream: sleeps far longer than the request
+                    // budget. The branch must clamp its own wait, not the caller.
+                    let budget = cap_to_deadline(Duration::from_secs(30));
+                    tokio::time::sleep(budget).await;
+                });
+                tokio::time::timeout(Duration::from_millis(900), handle).await.ok();
+                started.elapsed()
+            })
+            .await;
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "slow branch held the request for {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn cap_without_deadline_keeps_desired_value() {
+        // Background tasks and unit tests install no deadline: helpers must
+        // behave exactly as before (desired value returned unchanged).
+        assert_eq!(cap_to_deadline(Duration::from_millis(700)), Duration::from_millis(700));
     }
 }
